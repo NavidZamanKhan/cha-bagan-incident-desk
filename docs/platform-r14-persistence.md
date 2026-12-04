@@ -1,0 +1,9 @@
+# R14 persistence handoff for Navid
+
+Use the existing PostgreSQL `AuditStore` and incident stream. No learning-specific table or parallel log is needed.
+
+- Send an operator correction to `POST /api/v1/incidents/{id}/corrections` with a trusted bearer identity, `If-Match` incident version and `Idempotency-Key`. The body carries `before`, `after`, `evidence_refs`, `rationale`, `feature_signature`, and optional `supersedes`. The server takes reviewer identity and incident scope from trusted state, sets `valid_from`, and appends `ATTRIBUTION_CORRECTED` with evidence references. Unknown evidence, stale versions, read-only actors, and changed idempotency retries are refused. Memory mode refuses durable corrections.
+- Read approved corrections through `GET /api/v1/incidents/{id}/corrections`. Each item includes event ID, run ID, actor, recorded time, evidence references, and the canonical `Correction` fields. Reconstruct `Correction` with `Scope(**item["correction"]["scope"])` and the remaining fields; never treat an older decision-only `ATTRIBUTION_CORRECTED` event as a full precedent.
+- For a PIR or learning timeline, use `AuditStore.read(incident_id, after_version)` or `GET /api/v1/history/{incident_id}`. Filter `ATTRIBUTION_CORRECTED`, `CORRECTION_REUSED`, verification, action, and resolution events as needed. `read` is ordered by stream version and remains available after process restart. `load_projection(incident_id)` rebuilds the current view from the same events; replay does not dispatch effects. Navid's pure `learning.py` and `pir.py` consume these records after the application supplies validated references.
+
+The merged playground has Tahmid's `backend/domain/signals/impact.py`. Attribution and recovery planning implementations are not present in the integrated profile; their optional pipeline seams remain unbound. Real remediation remains disabled.

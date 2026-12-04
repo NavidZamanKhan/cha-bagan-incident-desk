@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime, timedelta
 from threading import RLock
 from typing import Any, Literal
@@ -170,13 +170,16 @@ class PostgresAuthorization:
                     (scope, key, digest, f"cmd-{uuid4()}", Jsonb({"version": version})))
 
     def _append_with_id(self, cur, stream_id: str, run_id: str, actor: Actor,
-                        kind: EventType, payload: dict[str, Any]) -> tuple[int, str]:
+                        kind: EventType, payload: dict[str, Any],
+                        evidence_refs: tuple[str, ...] = ()) -> tuple[int, str]:
         cur.execute("INSERT INTO platform_audit.streams (stream_id) VALUES (%s) ON CONFLICT DO NOTHING",
                     (stream_id,))
         cur.execute("SELECT version FROM platform_audit.streams WHERE stream_id = %s FOR UPDATE",
                     (stream_id,))
         version = cur.fetchone()[0] + 1
         event = _event(stream_id, version, run_id, actor, kind, payload)
+        if evidence_refs:
+            event = replace(event, evidence_refs=evidence_refs)
         cur.execute("INSERT INTO platform_audit.events (event_id, stream_id, stream_version, body) "
                     "VALUES (%s, %s, %s, %s)",
                     (event.event_id, stream_id, version, Jsonb(asdict(event))))
@@ -188,6 +191,45 @@ class PostgresAuthorization:
                 kind: EventType, payload: dict[str, Any]) -> int:
         version, _ = self._append_with_id(cur, stream_id, run_id, actor, kind, payload)
         return version
+
+    def record_correction(
+        self, command: CommandRequest, actor: Actor, expected_version: int,
+        idempotency_key: str,
+    ) -> Outcome:
+        """Append an approved human correction to the incident's existing audit stream."""
+        incident_id = command.incident_id or ""
+        payload = command.payload
+        digest = canonical_payload_digest(payload)
+        with _connect() as conn, conn.cursor() as cur:
+            scope_key = f"correction:{incident_id}"
+            prior = self._prior(cur, scope_key, idempotency_key, digest)
+            if prior is not None:
+                return prior
+            cur.execute("SELECT version FROM platform_audit.streams WHERE stream_id = %s FOR UPDATE",
+                        (incident_id,))
+            row = cur.fetchone()
+            if row is None:
+                return Outcome(f"cmd-{uuid4()}", ReceiptStatus.REFUSED, error="UNKNOWN_ENTITY")
+            if row[0] != expected_version:
+                return Outcome(f"cmd-{uuid4()}", ReceiptStatus.REFUSED, error="STALE_VERSION")
+            now = datetime.now(UTC).isoformat()
+            refs = tuple(payload["evidence_refs"])
+            correction = {
+                "id": f"corr-{uuid4()}", "scope": payload["scope"],
+                "before": payload["before"], "after": payload["after"],
+                "evidence_refs": list(refs), "reviewer": actor.subject,
+                "rationale": payload["rationale"].strip(),
+                "feature_signature": payload["feature_signature"].strip(),
+                "version": row[0] + 1, "valid_from": now,
+                "supersedes": payload.get("supersedes"),
+            }
+            run_id = self._resolve_run_id(cur, incident_id, command.run_id)
+            version, _ = self._append_with_id(
+                cur, incident_id, run_id, actor, EventType.ATTRIBUTION_CORRECTED,
+                correction, refs,
+            )
+            self._remember(cur, scope_key, idempotency_key, digest, version)
+            return Outcome(f"cmd-{uuid4()}", ReceiptStatus.APPLIED, version=version)
 
     def kill(self, actor: Actor, enabled: bool, expected_version: int,
              idempotency_key: str = "", rationale: str = "") -> Outcome:
@@ -1349,6 +1391,11 @@ class MemoryAuthorization:
                  idempotency_key: str = "") -> Outcome:
         return Outcome(f"cmd-{uuid4()}", ReceiptStatus.REFUSED,
                        error="NON_DURABLE_MODE", detail="Approval is not durable")
+
+    def record_correction(self, command: CommandRequest, actor: Actor,
+                          expected_version: int, idempotency_key: str) -> Outcome:
+        return Outcome(f"cmd-{uuid4()}", ReceiptStatus.REFUSED,
+                       error="NON_DURABLE_MODE", detail="Correction requires durable audit storage")
 
     def control(self, command: CommandRequest, actor: Actor, expected_version: int,
                 idempotency_key: str = "") -> Outcome:

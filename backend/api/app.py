@@ -19,6 +19,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.security import HTTPBearer
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.responses import JSONResponse, Response
@@ -141,6 +142,16 @@ class DecisionRequest(BaseModel):
         if parsed.tzinfo is None:
             raise ValueError("expires_at must include a timezone")
         return parsed.astimezone(UTC).isoformat()
+
+
+class CorrectionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    before: dict = Field(min_length=1)
+    after: dict = Field(min_length=1)
+    evidence_refs: list[str] = Field(min_length=1)
+    rationale: str = Field(min_length=1)
+    feature_signature: str = Field(min_length=1)
+    supersedes: str | None = None
 
 
 class KillRequest(BaseModel):
@@ -434,7 +445,7 @@ def create_app(
         allow_origins=("http://localhost:5173", "http://127.0.0.1:5173"),
         allow_credentials=False,
         allow_methods=("GET", "POST", "PATCH", "PUT"),
-        allow_headers=("Content-Type", "Idempotency-Key", "If-Match"),
+        allow_headers=("Authorization", "Content-Type", "Idempotency-Key", "If-Match"),
     )
 
     @app.get("/livez")
@@ -661,10 +672,13 @@ def create_app(
                                       "detail": "No verified server-side identity was supplied"})
         return actor
 
-    @app.post("/api/v1/session")
-    def session(request: Request):
-        actor = trusted_actor(request)
-        return jsonable_encoder(actor)
+    @app.post(
+        "/api/v1/session",
+        dependencies=[Depends(HTTPBearer(auto_error=False))],
+        responses={403: {"description": "Trusted actor required"}},
+    )
+    def session(request: Request) -> Actor:
+        return trusted_actor(request)
 
     def command_response(outcome: Outcome):
         if outcome.status is not ReceiptStatus.REFUSED:
@@ -686,6 +700,30 @@ def create_app(
         command = CommandRequest("decision", incident_id, None, payload=body.model_dump())
         return command_response(app.state.command_service.handle(
             command, actor, if_match, idempotency_key or ""))
+
+    @app.post("/api/v1/incidents/{incident_id}/corrections")
+    def record_correction(incident_id: str, body: CorrectionRequest, request: Request,
+                          if_match: int | None = Header(default=None, alias="If-Match"),
+                          idempotency_key: str | None = Header(default=None, alias="Idempotency-Key")):
+        actor = trusted_actor(request)
+        command = CommandRequest("record_correction", incident_id, None,
+                                 payload=body.model_dump())
+        return command_response(app.state.command_service.handle(
+            command, actor, if_match, idempotency_key or ""))
+
+    @app.get("/api/v1/incidents/{incident_id}/corrections")
+    def corrections(incident_id: str, store: Store):
+        events = store.read(incident_id)
+        if not events:
+            raise HTTPException(404, "Incident not found")
+        items = [
+            {"event_id": event.event_id, "run_id": event.run_id,
+             "recorded_at": event.recorded_at, "actor": jsonable_encoder(event.actor),
+             "correction": event.payload, "evidence_refs": event.evidence_refs}
+            for event in events if event.event_type is EventType.ATTRIBUTION_CORRECTED
+            and "before" in event.payload and "after" in event.payload
+        ]
+        return {"items": jsonable_encoder(items), "next_cursor": None}
 
     @app.post("/api/v1/incidents/{incident_id}/control")
     def control(incident_id: str, body: ControlRequest, request: Request,

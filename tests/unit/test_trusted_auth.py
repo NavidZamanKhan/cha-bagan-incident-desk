@@ -11,6 +11,26 @@ from backend.api.app import create_app
 from backend.api.auth import BearerIdentities
 
 
+def test_session_contract_accepts_browser_authorization_header(monkeypatch):
+    monkeypatch.setenv("CHA_BAGAN_STORE_BACKEND", "memory")
+    client = TestClient(create_app())
+    response = client.options("/api/v1/session", headers={
+        "Origin": "http://localhost:5173",
+        "Access-Control-Request-Method": "POST",
+        "Access-Control-Request-Headers": "authorization",
+    })
+    assert response.status_code == 200
+    assert "authorization" in response.headers["Access-Control-Allow-Headers"].lower()
+    schema = client.get("/openapi.json").json()
+    operation = schema["paths"]["/api/v1/session"]["post"]
+    scheme_name = next(iter(operation["security"][0]))
+    assert schema["components"]["securitySchemes"][scheme_name]["scheme"] == "bearer"
+    assert operation["responses"]["200"]["content"]["application/json"]["schema"] == {
+        "$ref": "#/components/schemas/Actor",
+    }
+    assert "403" in operation["responses"]
+
+
 def test_session_and_protected_commands_use_same_identity_on_replicas(monkeypatch, tmp_path):
     monkeypatch.setenv("CHA_BAGAN_STORE_BACKEND", "memory")
     credentials = {name: secrets.token_urlsafe(48)

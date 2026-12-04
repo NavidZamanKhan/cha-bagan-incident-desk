@@ -1,6 +1,7 @@
 """Trusted command gate; deterministic safety policy is injected, never recreated here."""
 
 from collections.abc import Callable
+from dataclasses import asdict
 from uuid import uuid4
 
 from backend.adapters.persistence.authorization import MemoryAuthorization, PostgresAuthorization
@@ -11,6 +12,7 @@ from backend.contracts import (
     AutonomyLevel,
     CommandRequest,
     EvaluateGuardsFn,
+    EventType,
     GuardEntry,
     GuardOutcome,
     GuardTrace,
@@ -80,13 +82,42 @@ class PlatformIncidentCommand:
         if expected_version is None or expected_version < 0 or not idempotency_key:
             return Outcome(f"cmd-{uuid4()}", ReceiptStatus.REFUSED,
                            error="INVALID_FIELD", detail="Version and key required")
+        if kind == "record_correction":
+            view = self.store.load_projection(command.incident_id or "")
+            if view is None:
+                return Outcome(f"cmd-{uuid4()}", ReceiptStatus.REFUSED, error="UNKNOWN_ENTITY")
+            payload = command.payload
+            refs = tuple(payload.get("evidence_refs") or ())
+            known_refs = {ref for event in self.store.read(view.incident_id)
+                          for ref in event.evidence_refs}
+            prior_ids = {event.payload.get("id") for event in self.store.read(view.incident_id)
+                         if event.event_type is EventType.ATTRIBUTION_CORRECTED}
+            if (not isinstance(payload.get("before"), dict)
+                    or not isinstance(payload.get("after"), dict)
+                    or not payload["before"] or not payload["after"]
+                    or not isinstance(payload.get("rationale"), str)
+                    or not payload["rationale"].strip()
+                    or not isinstance(payload.get("feature_signature"), str)
+                    or not payload["feature_signature"].strip()
+                    or not refs or len(refs) != len(set(refs))
+                    or not set(refs) <= known_refs
+                    or (payload.get("supersedes") is not None
+                        and payload["supersedes"] not in prior_ids)):
+                return Outcome(f"cmd-{uuid4()}", ReceiptStatus.REFUSED,
+                               error="INVALID_FIELD", detail="Correction evidence or fields invalid")
+            trusted = CommandRequest(
+                command.command_type, view.incident_id, view.run_id,
+                payload={**payload, "evidence_refs": refs, "scope": asdict(view.scope)},
+            )
+            return self.ledger.record_correction(trusted, actor, expected_version, idempotency_key)
         if kind == "kill":
-            if "enabled" not in command.payload:
+            enabled = command.payload.get("enabled")
+            if not isinstance(enabled, bool):
                 return Outcome(f"cmd-{uuid4()}", ReceiptStatus.REFUSED, error="INVALID_FIELD")
-            if command.payload["enabled"] is False and actor.role is not ActorRole.SRE_LEAD:
+            if not enabled and actor.role is not ActorRole.SRE_LEAD:
                 return Outcome(f"cmd-{uuid4()}", ReceiptStatus.REFUSED,
                                error="FORBIDDEN", detail="SRE lead required to clear kill")
-            return self.ledger.kill(actor, bool(command.payload["enabled"]),
+            return self.ledger.kill(actor, enabled,
                                     expected_version, idempotency_key,
                                     command.payload.get("rationale", ""))
         if kind == "decision":
