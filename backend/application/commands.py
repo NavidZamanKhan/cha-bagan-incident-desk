@@ -81,12 +81,13 @@ class PlatformIncidentCommand:
             return Outcome(f"cmd-{uuid4()}", ReceiptStatus.REFUSED,
                            error="INVALID_FIELD", detail="Version and key required")
         if kind == "kill":
-            if "enabled" not in command.payload:
+            enabled = command.payload.get("enabled")
+            if not isinstance(enabled, bool):
                 return Outcome(f"cmd-{uuid4()}", ReceiptStatus.REFUSED, error="INVALID_FIELD")
-            if command.payload["enabled"] is False and actor.role is not ActorRole.SRE_LEAD:
+            if not enabled and actor.role is not ActorRole.SRE_LEAD:
                 return Outcome(f"cmd-{uuid4()}", ReceiptStatus.REFUSED,
                                error="FORBIDDEN", detail="SRE lead required to clear kill")
-            return self.ledger.kill(actor, bool(command.payload["enabled"]),
+            return self.ledger.kill(actor, enabled,
                                     expected_version, idempotency_key,
                                     command.payload.get("rationale", ""))
         if kind == "decision":
