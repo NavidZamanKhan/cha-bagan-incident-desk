@@ -1,0 +1,27 @@
+services:
+  platform-postgres:
+    image: postgres:16-alpine
+    container_name: cha-bagan-platform-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: cha_bagan_platform
+      POSTGRES_DB: cha_bagan_validation
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
+      POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256
+    ports:
+      - "127.0.0.1:15432:5432"
+    volumes:
+      - platform_pgdata:/var/lib/postgresql/data
+      - type: bind
+        source: ${CHA_BAGAN_PG_PASSWORD_FILE:?Set the local password file path}
+        target: /run/secrets/postgres_password
+        read_only: true
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U cha_bagan_platform -d cha_bagan_validation"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+volumes:
+  platform_pgdata:
+    name: cha_bagan_platform_pgdata
