@@ -167,6 +167,7 @@ class ReplayIntake:
             "dataset_ref": run.dataset_ref,
             "reading": run.reading.value,
             "source_hash": run.source_hash,
+            "config_version": run.config_version,
         })
         previous = self.store.lookup_command("replay-intake", key)
         if previous is not None:

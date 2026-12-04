@@ -100,7 +100,8 @@ def test_signals_bridge_marks_empty_population_unavailable():
     context = RunContext("run-empty", Scope(environment="fixture"), window.end,
                          "v0.1", "fixture", "corr-empty")
     result = callables[1]((), window, {}, context)
-    assert result.total == 0 and result.quality is DataQuality.UNAVAILABLE
+    assert result.good is None and result.bad is None and result.total is None
+    assert result.quality is DataQuality.UNAVAILABLE
 
 
 def test_investigate_fails_closed_without_runner_and_blocks_agent_writes(monkeypatch):

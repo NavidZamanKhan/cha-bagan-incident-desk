@@ -26,7 +26,7 @@ def load_raw_slo_config(path: Path | str | None = None) -> tuple[dict[str, Any],
     if parsed is None:
         return {}, "contract-v0.1"
     if not isinstance(parsed, dict):
-        raise ValueError("SLO configuration file must contain a top-level YAML mapping")
+        raise TypeError("SLO configuration file must contain a top-level YAML mapping")
     explicit_ver = parsed.get("config_version")
     version = (
         str(explicit_ver)

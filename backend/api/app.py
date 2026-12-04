@@ -49,10 +49,16 @@ from backend.application.agent_bridge import (
 )
 from backend.application.alerts import AlertPolicy, PlatformAlertService
 from backend.application.commands import PlatformIncidentCommand
-from backend.application.intake import ReplayIntake, project_incident, run_from_event
+from backend.application.intake import (
+    ReplayIntake,
+    infer_edge_service,
+    project_incident,
+    run_from_event,
+)
 from backend.application.pipeline import PipelineComponents, PipelineOrchestrator, pipeline_progress
 from backend.application.safety_context import build_safety_snapshot, planned_action_from_command
 from backend.application.sli_bridge import build_signals_sli_callables
+from backend.application.slo_config import load_raw_slo_config
 from backend.application.verification import HoldPolicy, RecoveryVerificationService
 from backend.contracts import (
     Actor,
@@ -389,6 +395,7 @@ def create_app(
                             doubles["changes"]),
         ),
     }
+    slo_policy, slo_version = load_raw_slo_config()
     signals_sli = build_signals_sli_callables()
     if signals_sli is not None:
         default_profiles["signals_real"] = PipelineComponents(
@@ -461,18 +468,19 @@ def create_app(
             id=f"run-{uuid4()}", dataset_ref=body.dataset_ref, reading=body.reading,
             source_hash=source_hash, clock_mode=ClockMode.REPLAY,
             original_window=source_window, mapped_window=source_window,
-            adapter_profile="fixture-corrected", config_version="contract-v0.1",
+            adapter_profile="fixture-corrected", config_version=slo_version,
             status=RunStatus.DEGRADED, seed=_catalog()["seed"],
         )
         key = idempotency_key or canonical_payload_digest({
             "dataset_ref": body.dataset_ref, "reading": body.reading.value,
-            "source_hash": source_hash,
+            "source_hash": source_hash, "config_version": slo_version,
         })
         if len(key) > 256 or not key.strip():
             raise HTTPException(400, "Invalid Idempotency-Key")
         persisted, incident_id, replayed = ReplayIntake(store).start(
             run, key=key,
             metric_ids=tuple(item["id"] for item in fixture.get("metric_series", ())),
+            service=infer_edge_service(fixture),
         )
         components = profiles[selected_profile]
         rows = None
@@ -480,7 +488,7 @@ def create_app(
             block = fixture["request_observations"]
             rows = tuple(dict(zip(block["columns"], row, strict=True))
                          for row in block["rows"])
-        orchestrator = PipelineOrchestrator(store, components)
+        orchestrator = PipelineOrchestrator(store, components, slo_policy=slo_policy)
         progress = orchestrator.run(
             persisted, incident_id, source_rows=rows,
         )
