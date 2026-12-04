@@ -806,15 +806,183 @@ class PostgresAuthorization:
             "outbox_ambiguous": ambiguous,
         }
 
+    def get_autonomy_level(self, incident_id: str) -> AutonomyLevel:
+        with _connect() as conn, conn.cursor() as cur:
+            return self._autonomy_level(cur, incident_id)
+
+    def record_proposal(
+        self, command: CommandRequest, actor: Actor,
+        expected_version: int | None, idempotency_key: str,
+    ) -> Outcome:
+        """Persist non-mutating agent/human proposal events without emitting external effects."""
+        incident_id = command.incident_id or ""
+        kind = command.command_type
+        payload = dict(command.payload)
+        with _connect() as conn, conn.cursor() as cur:
+            scope = f"proposal:{incident_id}"
+            digest = canonical_payload_digest({"kind": kind, "payload": payload})
+            prior = self._prior(cur, scope, idempotency_key, digest)
+            if prior is not None:
+                return prior
+            cur.execute("SELECT version FROM platform_audit.streams WHERE stream_id = %s FOR UPDATE",
+                        (incident_id,))
+            row = cur.fetchone()
+            if row is None:
+                self._audit_refusal(cur, incident_id, kind, actor, idempotency_key,
+                                    "UNKNOWN_ENTITY", "Incident not found")
+                return Outcome(f"cmd-{uuid4()}", ReceiptStatus.REFUSED,
+                               error="UNKNOWN_ENTITY", detail="Incident not found")
+            if expected_version is not None and row[0] != expected_version:
+                self._audit_refusal(cur, incident_id, kind, actor, idempotency_key,
+                                    "STALE_VERSION", "Incident version changed")
+                return Outcome(f"cmd-{uuid4()}", ReceiptStatus.REFUSED,
+                               error="STALE_VERSION", detail="Incident version changed")
+            run_id = self._resolve_run_id(cur, incident_id, command.run_id)
+            if kind == "propose_plan":
+                event_type = EventType.PLAN_PROPOSED
+                action_digest = str(
+                    payload.get("action_digest")
+                    or canonical_payload_digest(payload.get("actions") or payload)
+                )
+                plan_version = int(payload.get("plan_version") or 1)
+                event_payload = {
+                    **payload,
+                    "action_digest": action_digest,
+                    "plan_version": plan_version,
+                    "provisional_proposal": True,
+                    "human_approved": False,
+                    "external_execution": False,
+                }
+            elif kind == "propose_attribution":
+                event_type = EventType.CAUSE_ATTRIBUTED
+                event_payload = {
+                    **payload,
+                    "provisional_proposal": True,
+                    "human_confirmed": False,
+                    "external_execution": False,
+                }
+            else:
+                event_type = EventType.APPROVAL_REQUESTED
+                event_payload = {
+                    **payload,
+                    "provisional_proposal": True,
+                    "external_execution": False,
+                }
+            version = self._append(cur, incident_id, run_id, actor, event_type, event_payload)
+            self._remember(cur, scope, idempotency_key, digest, version)
+            return Outcome(f"cmd-{uuid4()}", ReceiptStatus.APPLIED, version=version)
+
+    def record_agent_step(
+        self, command: CommandRequest, actor: Actor,
+        expected_version: int | None, idempotency_key: str,
+    ) -> Outcome:
+        """Persist bounded agent TrajectoryStep via EventType.AGENT_STEP_RECORDED."""
+        incident_id = command.incident_id or ""
+        payload = dict(command.payload)
+        with _connect() as conn, conn.cursor() as cur:
+            scope = f"agent-step:{incident_id}"
+            digest = canonical_payload_digest(payload)
+            prior = self._prior(cur, scope, idempotency_key, digest)
+            if prior is not None:
+                return prior
+            cur.execute("SELECT version FROM platform_audit.streams WHERE stream_id = %s FOR UPDATE",
+                        (incident_id,))
+            row = cur.fetchone()
+            if row is None:
+                return Outcome(f"cmd-{uuid4()}", ReceiptStatus.REFUSED,
+                               error="UNKNOWN_ENTITY", detail="Incident not found")
+            if expected_version is not None and row[0] != expected_version:
+                return Outcome(f"cmd-{uuid4()}", ReceiptStatus.REFUSED,
+                               error="STALE_VERSION", detail="Incident version changed")
+            run_id = self._resolve_run_id(cur, incident_id, command.run_id)
+            version = self._append(cur, incident_id, run_id, actor,
+                                   EventType.AGENT_STEP_RECORDED, payload)
+            self._remember(cur, scope, idempotency_key, digest, version)
+            return Outcome(f"cmd-{uuid4()}", ReceiptStatus.APPLIED, version=version)
+
 
 class MemoryAuthorization:
     """Ephemeral control records; effect reservation is always refused."""
 
-    def __init__(self) -> None:
+    def __init__(self, store: Any = None) -> None:
         self._lock = RLock()
+        self._store = store
         self.kill_enabled = True
         self.version = 0
         self._kill_keys: dict[str, tuple[str, int]] = {}
+        self._proposal_keys: dict[tuple[str, str], tuple[str, int]] = {}
+
+    def get_autonomy_level(self, incident_id: str) -> AutonomyLevel:
+        return AutonomyLevel.L0
+
+    def record_proposal(
+        self, command: CommandRequest, actor: Actor,
+        expected_version: int | None, idempotency_key: str,
+    ) -> Outcome:
+        return self._append_memory_event(command, actor, expected_version, idempotency_key,
+                                         is_step=False)
+
+    def record_agent_step(
+        self, command: CommandRequest, actor: Actor,
+        expected_version: int | None, idempotency_key: str,
+    ) -> Outcome:
+        return self._append_memory_event(command, actor, expected_version, idempotency_key,
+                                         is_step=True)
+
+    def _append_memory_event(
+        self, command: CommandRequest, actor: Actor,
+        expected_version: int | None, idempotency_key: str, *, is_step: bool,
+    ) -> Outcome:
+        incident_id = command.incident_id or ""
+        kind = command.command_type
+        payload = dict(command.payload)
+        scope = f"{'agent-step' if is_step else 'proposal'}:{incident_id}"
+        digest = canonical_payload_digest({"kind": kind, "payload": payload})
+        with self._lock:
+            prior = self._proposal_keys.get((scope, idempotency_key))
+            if prior is not None:
+                if prior[0] != digest:
+                    return Outcome(f"cmd-{uuid4()}", ReceiptStatus.REFUSED,
+                                   error="IDEMPOTENCY_CONFLICT", replayed=True)
+                return Outcome(f"cmd-{uuid4()}", ReceiptStatus.APPLIED,
+                               version=prior[1], replayed=True)
+            if self._store is None:
+                return Outcome(f"cmd-{uuid4()}", ReceiptStatus.REFUSED,
+                               error="NON_DURABLE_MODE", detail="Memory store unavailable")
+            events = self._store.read(incident_id)
+            if not events:
+                return Outcome(f"cmd-{uuid4()}", ReceiptStatus.REFUSED,
+                               error="UNKNOWN_ENTITY", detail="Incident not found")
+            cur_ver = events[-1].stream_version
+            if expected_version is not None and cur_ver != expected_version:
+                return Outcome(f"cmd-{uuid4()}", ReceiptStatus.REFUSED,
+                               error="STALE_VERSION", detail="Incident version changed")
+            if is_step:
+                ev_type = EventType.AGENT_STEP_RECORDED
+                ev_payload = payload
+            elif kind == "propose_plan":
+                ev_type = EventType.PLAN_PROPOSED
+                ev_payload = {
+                    **payload,
+                    "action_digest": str(payload.get("action_digest")
+                                         or canonical_payload_digest(payload.get("actions") or payload)),
+                    "plan_version": int(payload.get("plan_version") or 1),
+                    "provisional_proposal": True,
+                    "human_approved": False,
+                    "external_execution": False,
+                }
+            elif kind == "propose_attribution":
+                ev_type = EventType.CAUSE_ATTRIBUTED
+                ev_payload = {**payload, "provisional_proposal": True,
+                              "human_confirmed": False, "external_execution": False}
+            else:
+                ev_type = EventType.APPROVAL_REQUESTED
+                ev_payload = {**payload, "provisional_proposal": True, "external_execution": False}
+            run_id = command.run_id or events[0].run_id
+            ev = _event(incident_id, cur_ver + 1, run_id, actor, ev_type, ev_payload)
+            self._store.commit(incident_id, cur_ver, (ev,))
+            self._proposal_keys[(scope, idempotency_key)] = (digest, cur_ver + 1)
+            return Outcome(f"cmd-{uuid4()}", ReceiptStatus.APPLIED, version=cur_ver + 1)
 
     def get_kill_state(self) -> dict[str, Any]:
         with self._lock:
