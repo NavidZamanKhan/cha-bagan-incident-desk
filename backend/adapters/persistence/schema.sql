@@ -1,0 +1,171 @@
+-- Step 3 prototype only: isolated in the dedicated cha_bagan_validation database.
+-- These private tables are not the shared application schema or contract.
+CREATE SCHEMA IF NOT EXISTS platform_step3_probe;
+
+CREATE TABLE IF NOT EXISTS platform_step3_probe.streams (
+    stream_id text PRIMARY KEY,
+    version bigint NOT NULL DEFAULT 0 CHECK (version >= 0),
+    snapshot jsonb NOT NULL DEFAULT '{}'::jsonb
+);
+
+CREATE TABLE IF NOT EXISTS platform_step3_probe.events (
+    event_id uuid PRIMARY KEY,
+    stream_id text NOT NULL REFERENCES platform_step3_probe.streams(stream_id),
+    stream_version bigint NOT NULL CHECK (stream_version > 0),
+    event_type text NOT NULL,
+    payload jsonb NOT NULL,
+    recorded_at timestamptz NOT NULL DEFAULT now(),
+    UNIQUE (stream_id, stream_version)
+);
+
+CREATE TABLE IF NOT EXISTS platform_step3_probe.command_keys (
+    scope text NOT NULL,
+    idempotency_key text NOT NULL,
+    payload_digest text NOT NULL,
+    outcome jsonb,
+    PRIMARY KEY (scope, idempotency_key)
+);
+
+CREATE TABLE IF NOT EXISTS platform_step3_probe.command_attempts (
+    attempt_id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    scope text NOT NULL,
+    idempotency_key text NOT NULL,
+    payload_digest text NOT NULL,
+    disposition text NOT NULL CHECK (disposition IN ('replayed', 'conflict')),
+    recorded_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS platform_step3_probe.outbox (
+    outbox_id uuid PRIMARY KEY,
+    event_id uuid NOT NULL REFERENCES platform_step3_probe.events(event_id),
+    destination text NOT NULL,
+    delivery_key text NOT NULL,
+    payload jsonb NOT NULL,
+    status text NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'delivered')),
+    created_at timestamptz NOT NULL DEFAULT now(),
+    UNIQUE (destination, delivery_key)
+);
+
+-- Canonical AuditStore tables. The Step 3 probe schema above is preserved.
+CREATE SCHEMA IF NOT EXISTS platform_audit;
+
+CREATE TABLE IF NOT EXISTS platform_audit.streams (
+    stream_id text PRIMARY KEY,
+    version bigint NOT NULL DEFAULT 0 CHECK (version >= 0)
+);
+
+CREATE TABLE IF NOT EXISTS platform_audit.events (
+    event_id text PRIMARY KEY,
+    stream_id text NOT NULL REFERENCES platform_audit.streams(stream_id),
+    stream_version bigint NOT NULL CHECK (stream_version > 0),
+    body jsonb NOT NULL,
+    UNIQUE (stream_id, stream_version)
+);
+
+CREATE TABLE IF NOT EXISTS platform_audit.reservations (
+    scope_key text NOT NULL,
+    idempotency_key text NOT NULL,
+    payload_digest text NOT NULL,
+    command_id text NOT NULL,
+    status text NOT NULL,
+    outcome_payload jsonb,
+    commit_stream_id text,
+    commit_version bigint,
+    commit_event_ids jsonb,
+    PRIMARY KEY (scope_key, idempotency_key)
+);
+
+CREATE TABLE IF NOT EXISTS platform_audit.command_attempts (
+    attempt_id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    scope_key text NOT NULL,
+    idempotency_key text NOT NULL,
+    payload_digest text NOT NULL,
+    disposition text NOT NULL CHECK (disposition IN ('replayed', 'conflict')),
+    recorded_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS platform_audit.outbox (
+    id text PRIMARY KEY,
+    event_id text NOT NULL REFERENCES platform_audit.events(event_id),
+    destination text NOT NULL,
+    delivery_key text NOT NULL,
+    payload jsonb NOT NULL,
+    status text NOT NULL CHECK (status IN ('pending', 'leased', 'acked')),
+    lease_until timestamptz,
+    fence bigint NOT NULL DEFAULT 0 CHECK (fence >= 0),
+    attempts integer NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+    next_at timestamptz,
+    worker_id text,
+    UNIQUE (destination, delivery_key)
+);
+
+-- Step 8 safety state. The singleton row serializes kill changes and admissions.
+CREATE TABLE IF NOT EXISTS platform_audit.safety_control (
+    id boolean PRIMARY KEY DEFAULT true CHECK (id),
+    kill_enabled boolean NOT NULL DEFAULT true,
+    version bigint NOT NULL DEFAULT 0
+);
+INSERT INTO platform_audit.safety_control (id) VALUES (true) ON CONFLICT DO NOTHING;
+
+CREATE TABLE IF NOT EXISTS platform_audit.safety_decisions (
+    incident_id text NOT NULL,
+    action_digest text NOT NULL,
+    plan_version bigint NOT NULL,
+    approved_incident_version bigint NOT NULL,
+    decision text NOT NULL,
+    actor_subject text NOT NULL,
+    expires_at timestamptz,
+    PRIMARY KEY (incident_id, action_digest)
+);
+
+CREATE TABLE IF NOT EXISTS platform_audit.action_admissions (
+    incident_id text NOT NULL,
+    idempotency_key text NOT NULL,
+    payload_digest text NOT NULL,
+    admitted_at timestamptz NOT NULL DEFAULT now(),
+    status text NOT NULL CHECK (status IN ('reserved', 'refused')),
+    reason text,
+    PRIMARY KEY (incident_id, idempotency_key)
+);
+CREATE INDEX IF NOT EXISTS action_admissions_hour_idx
+    ON platform_audit.action_admissions (admitted_at) WHERE status = 'reserved';
+
+CREATE TABLE IF NOT EXISTS platform_audit.refusal_audit (
+    attempt_id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    incident_id text,
+    command_type text NOT NULL,
+    actor_subject text NOT NULL,
+    idempotency_key text,
+    reason text NOT NULL,
+    detail text,
+    recorded_at timestamptz NOT NULL DEFAULT now()
+);
+
+-- Step 9 worker execution ledger and heartbeats.
+CREATE TABLE IF NOT EXISTS platform_audit.outbox_executions (
+    outbox_id text PRIMARY KEY REFERENCES platform_audit.outbox(id) ON DELETE CASCADE,
+    incident_id text NOT NULL,
+    effect_key text NOT NULL UNIQUE,
+    execution_mode text NOT NULL CHECK (execution_mode IN ('simulated')),
+    status text NOT NULL CHECK (
+        status IN ('queued', 'admitted', 'applied', 'reconciled', 'compensated',
+                   'retry_scheduled', 'refused', 'failed', 'ambiguous')
+    ),
+    attempts integer NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+    last_fence bigint NOT NULL DEFAULT 0 CHECK (last_fence >= 0),
+    admitted_at timestamptz,
+    provider_ref text,
+    failure_reason text,
+    reconciled_at timestamptz,
+    updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS platform_audit.worker_heartbeats (
+    worker_id text PRIMARY KEY,
+    started_at timestamptz NOT NULL DEFAULT now(),
+    last_heartbeat_at timestamptz NOT NULL DEFAULT now(),
+    status text NOT NULL CHECK (status IN ('running', 'stopped')),
+    processed_count bigint NOT NULL DEFAULT 0 CHECK (processed_count >= 0),
+    failed_count bigint NOT NULL DEFAULT 0 CHECK (failed_count >= 0),
+    last_error text
+);
