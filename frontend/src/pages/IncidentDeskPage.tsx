@@ -1,4 +1,9 @@
+import { useState } from "react";
 import type { LifecycleState, Severity } from "../api/index.ts";
+import { AttributionPanel } from "../components/AttributionPanel.tsx";
+import { AutonomyControls } from "../components/AutonomyControls.tsx";
+import { EvidenceExplorer } from "../components/EvidenceExplorer.tsx";
+import { ImpactPanel } from "../components/ImpactPanel.tsx";
 import {
   AllowedActionsList,
   GapsAndDegradationNotice,
@@ -8,9 +13,21 @@ import {
   formatNullableText,
 } from "../components/IncidentBadges.tsx";
 import { IncidentList } from "../components/IncidentList.tsx";
+import { SliPanel } from "../components/SliPanel.tsx";
 import { EmptyState, ErrorBanner, LoadingState, StatusBadge } from "../components/StatusStates.tsx";
+import { TopologyView } from "../components/TopologyView.tsx";
+import { TrajectoryPanel } from "../components/TrajectoryPanel.tsx";
 import { useIncidentDesk } from "../hooks/useDeskData.ts";
 import type { IncidentDeskPageProps } from "../state/f3Contracts.ts";
+
+type IncidentDetailTab = "overview" | "slo_topology" | "evidence_attribution" | "trajectory_controls";
+
+const DETAIL_TABS: readonly { id: IncidentDetailTab; label: string }[] = [
+  { id: "overview", label: "Overview" },
+  { id: "slo_topology", label: "SLO, Impact & Topology" },
+  { id: "evidence_attribution", label: "Evidence & Root Cause" },
+  { id: "trajectory_controls", label: "AI Trajectory & Controls" },
+];
 
 const SEVERITY_OPTIONS: readonly (Severity | "ALL")[] = [
   "ALL",
@@ -40,7 +57,11 @@ export function IncidentDeskPage({
   selectedIncidentId,
   onSelectIncident,
   onNavigateScenarios,
+  killSwitch = null,
+  platformHealth = null,
+  onControlStateChanged,
 }: IncidentDeskPageProps) {
+  const [activeTab, setActiveTab] = useState<IncidentDetailTab>("overview");
   const { state, filteredIncidents, setFilters, resetFilters, refreshNow } = useIncidentDesk(
     client,
     mode,
@@ -252,6 +273,30 @@ export function IncidentDeskPage({
                   degradedSources={incident.degraded_sources}
                 />
 
+                <div
+                  className="desk-detail-tabs"
+                  role="tablist"
+                  aria-label="Incident workspace views"
+                >
+                  {DETAIL_TABS.map((tab) => {
+                    const selected = activeTab === tab.id;
+                    return (
+                      <button
+                        key={tab.id}
+                        type="button"
+                        role="tab"
+                        aria-selected={selected}
+                        className="desk-detail-tab"
+                        onClick={() => setActiveTab(tab.id)}
+                      >
+                        {tab.label}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {activeTab === "overview" ? (
+                  <>
                 <section className="detail-section" aria-labelledby="scope-heading">
                   <h3 id="scope-heading" className="detail-section-title">
                     Affected Scope
@@ -476,6 +521,69 @@ export function IncidentDeskPage({
                   </h3>
                   <AllowedActionsList actions={incident.allowed_actions} />
                 </section>
+                  </>
+                ) : null}
+
+                {activeTab === "slo_topology" ? (
+                  <div className="desk-tab-stack" role="tabpanel" aria-label="SLO, Impact and Topology">
+                    <SliPanel
+                      sliSummary={incident.sli_summary}
+                      budget={incident.budget}
+                      sliRefs={incident.sli_refs}
+                      gaps={incident.gaps}
+                    />
+                    <ImpactPanel
+                      impact={incident.impact}
+                      scope={incident.scope}
+                      severity={incident.severity}
+                      severityReason={incident.severity_reason}
+                    />
+                    <TopologyView
+                      scope={incident.scope}
+                      attribution={incident.attribution}
+                      plans={incident.plans}
+                      degradedSources={incident.degraded_sources}
+                    />
+                  </div>
+                ) : null}
+
+                {activeTab === "evidence_attribution" ? (
+                  <div className="desk-tab-stack" role="tabpanel" aria-label="Evidence and Root Cause">
+                    <AttributionPanel
+                      attribution={incident.attribution}
+                      incidentId={incident.incident_id}
+                      version={incident.version}
+                      mode={mode}
+                    />
+                    <EvidenceExplorer
+                      client={client}
+                      mode={mode}
+                      incident={incident}
+                    />
+                  </div>
+                ) : null}
+
+                {activeTab === "trajectory_controls" ? (
+                  <div className="desk-tab-stack" role="tabpanel" aria-label="AI Trajectory and Controls">
+                    <AutonomyControls
+                      client={client}
+                      mode={mode}
+                      incident={incident}
+                      killSwitch={killSwitch}
+                      platformHealth={platformHealth}
+                      onStateChanged={() => {
+                        onControlStateChanged?.();
+                        void refreshNow();
+                      }}
+                    />
+                    <TrajectoryPanel
+                      client={client}
+                      mode={mode}
+                      incidentId={incident.incident_id}
+                      onInvestigationComplete={() => void refreshNow()}
+                    />
+                  </div>
+                ) : null}
               </div>
             ) : null}
           </section>

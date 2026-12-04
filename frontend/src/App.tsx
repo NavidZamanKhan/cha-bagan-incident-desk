@@ -225,6 +225,9 @@ export default function App() {
           selectedIncidentId={selectedIncidentId}
           onSelectIncident={setSelectedIncidentId}
           onNavigateScenarios={handleNavigateScenarios}
+          killSwitch={killSwitch}
+          platformHealth={health}
+          onControlStateChanged={() => void loadBootstrapState()}
         />
       ) : null}
 

@@ -9,7 +9,9 @@ import type {
   ErrorBody,
   HumanDecisionState,
   IncidentView,
+  KillSwitchState,
   LifecycleState,
+  PlatformHealth,
   ProcessingStatus,
   RunReading,
   RunResponse,
@@ -142,4 +144,7 @@ export interface IncidentDeskPageProps {
   selectedIncidentId: string | null;
   onSelectIncident: (incidentId: string | null) => void;
   onNavigateScenarios: () => void;
+  killSwitch?: KillSwitchState | null;
+  platformHealth?: PlatformHealth | null;
+  onControlStateChanged?: () => void;
 }
