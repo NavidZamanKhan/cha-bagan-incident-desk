@@ -1,6 +1,6 @@
 # CHA-BAGAN INCIDENT DESK — Shared Contract v0.1
 
-**Status:** Review revision 2 (Akib evidence-seam corrections incorporated); ready for final consumer sign-off. Not yet collectively approved or materialized. **Team:** Insomniacs. **Date:** 2026-12-04. **Contract editor:** lead AI / Navid. This is a proposed implementation agreement, not an organizer-issued specification. Part II and Section 17 override earlier text. Sources checked: official statement §§11–12, 18–20; organizer ZIP `docs/API.md`, `examples/api/*.json`, and `fixtures/corrected/scenario-{A,B,F}.compact.json`; Master Engineering Dossier §§7–8. No live services or app tests were run in this review.
+**Status:** Collectively approved by all four owners (Tahmid, Akib, Sakib, Navid) and lead AI; materialized on playground. **Team:** Insomniacs. **Date:** 2026-12-04. **Contract editor:** lead AI / Navid. This is a proposed implementation agreement, not an organizer-issued specification. Part II and Section 17 override earlier text. Sources checked: official statement §§11–12, 18–20; organizer ZIP `docs/API.md`, `examples/api/*.json`, and `fixtures/corrected/scenario-{A,B,F}.compact.json`; Master Engineering Dossier §§7–8. No live services or app tests were run in this review.
 
 ## 1. Revised team ownership and integration boundaries
 
@@ -248,7 +248,7 @@ Acceptance cases: preserve and automate organizer `tests/acceptance/cases-part1.
 
 ## 8. One focused review response (all AI managers)
 
-Reply within 250 words: APPROVED or BLOCKING CHANGES; quote exact section/field and replacement; identify mismatches with actual fixture/API reference and seam dependencies. No competing contracts or contract-dependent implementation until human sign-off; isolated work that does not change shared interfaces may proceed. Contract remains v0.1 draft until all four owners approve. Remaining uncertainties: application-level LLM credentials, full infrastructure readiness, Gitea PR/sync feasibility, renamed remote branches, exact scaffold paths, and DTO/OpenAPI validation implementation. These are not claimed verified here.
+Reply within 250 words: APPROVED or BLOCKING CHANGES; quote exact section/field and replacement; identify mismatches with actual fixture/API reference and seam dependencies. No competing contracts or contract-dependent implementation until human sign-off; isolated work that does not change shared interfaces may proceed. Contract v0.1 Review Revision 2 is collectively approved by all four owners and materialized on playground. Remaining uncertainties: application-level LLM credentials, full infrastructure readiness, Gitea PR/sync feasibility, renamed remote branches, exact scaffold paths, and DTO/OpenAPI validation implementation. These are not claimed verified here.
 
 
 ## 9. Backend implementation clarification (binding on sign-off)
