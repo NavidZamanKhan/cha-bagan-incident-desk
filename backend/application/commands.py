@@ -21,6 +21,12 @@ from backend.contracts import (
 
 _HUMAN = {ActorRole.SRE_ON_CALL, ActorRole.SRE_LEAD, ActorRole.MESH_OWNER,
           ActorRole.SERVICE_OWNER}
+_AGENT_SAFE_COMMANDS = frozenset({
+    "propose_attribution",
+    "propose_plan",
+    "ask_operator",
+    "record_agent_step",
+})
 
 
 class PlatformIncidentCommand:
@@ -54,13 +60,23 @@ class PlatformIncidentCommand:
         if not isinstance(actor, Actor) or actor.subject not in self.trusted_subjects:
             return Outcome(f"cmd-{uuid4()}", ReceiptStatus.REFUSED,
                            error="FORBIDDEN", detail="Trusted session actor required")
+        kind = command.command_type
+        if kind in _AGENT_SAFE_COMMANDS:
+            if actor.role not in (_HUMAN | {ActorRole.AGENT}):
+                return Outcome(f"cmd-{uuid4()}", ReceiptStatus.REFUSED,
+                               error="FORBIDDEN", detail="Operational or agent role required")
+            if not idempotency_key or (expected_version is not None and expected_version < 0):
+                return Outcome(f"cmd-{uuid4()}", ReceiptStatus.REFUSED,
+                               error="INVALID_FIELD", detail="Valid key and non-negative version required")
+            if kind == "record_agent_step":
+                return self.ledger.record_agent_step(command, actor, expected_version, idempotency_key)
+            return self.ledger.record_proposal(command, actor, expected_version, idempotency_key)
         if actor.role not in _HUMAN:
             return Outcome(f"cmd-{uuid4()}", ReceiptStatus.REFUSED,
                            error="FORBIDDEN", detail="Human operational role required")
         if expected_version is None or expected_version < 0 or not idempotency_key:
             return Outcome(f"cmd-{uuid4()}", ReceiptStatus.REFUSED,
                            error="INVALID_FIELD", detail="Version and key required")
-        kind = command.command_type
         if kind == "kill":
             if "enabled" not in command.payload:
                 return Outcome(f"cmd-{uuid4()}", ReceiptStatus.REFUSED, error="INVALID_FIELD")
