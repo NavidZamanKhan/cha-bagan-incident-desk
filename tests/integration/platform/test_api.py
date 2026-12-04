@@ -5,8 +5,10 @@ from uuid import uuid4
 import psycopg
 from fastapi.testclient import TestClient
 
-from backend.adapters.persistence._postgres import _connect
-from backend.api.app import app
+from backend.adapters.persistence._postgres import _connect, _install_schema
+from backend.adapters.persistence.authorization import PostgresAuthorization
+from backend.api.app import app, create_app
+from backend.contracts import Actor, ActorRole
 
 
 def test_replay_intake_and_read_routes():
@@ -52,7 +54,13 @@ def test_replay_intake_and_read_routes():
         assert evidence.status_code == 200
         assert evidence.json()["provenance"] == "fixture"
         assert evidence.json()["raw"]["id"] == "MET-A1"
-        assert client.post(f"/api/v1/incidents/{run['incident_id']}/actions", json={}).status_code == 404
+        refused = client.post(f"/api/v1/incidents/{run['incident_id']}/actions", json={
+            "plan_id": "p", "plan_version": 1, "action_id": "a", "target": "t",
+            "operation": "apply_simulated_action", "args": {}, "target_revision": "r",
+            "policy_version": "v", "evidence_refs": ["e"],
+        })
+        assert refused.status_code == 403
+        assert refused.json()["error"] == "FORBIDDEN"
         with _connect() as conn, conn.cursor() as cur:
             cur.execute("SELECT count(*) FROM platform_audit.events WHERE stream_id = %s", (run["incident_id"],))
             assert cur.fetchone()[0] == 3
@@ -89,3 +97,80 @@ def test_readiness_fails_closed_when_database_unavailable(monkeypatch):
     monkeypatch.setattr(app.state.audit_store, "check_ready", unavailable)
     response = TestClient(app).get("/readyz")
     assert response.status_code == 503
+
+
+def test_http_authorization_kill_switch_and_fail_closed_actions():
+    _install_schema()
+    current_role = {"role": ActorRole.SRE_ON_CALL, "subject": "oncall-1"}
+    lead = Actor("lead-1", ActorRole.SRE_LEAD)
+    authed_app = create_app(
+        actor_provider=lambda _req: Actor(current_role["subject"], current_role["role"]),
+        trusted_subjects=frozenset({"oncall-1", "lead-1"}),
+    )
+    client = TestClient(authed_app)
+    key = f"http-auth-{uuid4()}"
+    incident_id = None
+    try:
+        kill_state = client.get("/api/v1/controls/kill-switch").json()
+        assert kill_state["kill_enabled"] is True
+        platform = client.get("/api/v1/platform").json()
+        assert platform["durable_store"] is True
+        assert platform["kill_switch_enabled"] is True
+
+        # SRE_ON_CALL cannot clear kill switch.
+        denied = client.put("/api/v1/controls/kill-switch", json={"enabled": False},
+                            headers={"If-Match": str(kill_state["version"]),
+                                     "Idempotency-Key": f"{key}-deny"})
+        assert denied.status_code == 403
+
+        # SRE_LEAD clears kill switch; replay succeeds; conflict returns 409.
+        current_role.update({"subject": "lead-1", "role": ActorRole.SRE_LEAD})
+        cleared = client.put("/api/v1/controls/kill-switch", json={"enabled": False},
+                             headers={"If-Match": str(kill_state["version"]),
+                                      "Idempotency-Key": f"{key}-clear"})
+        assert cleared.status_code == 200
+        replay = client.put("/api/v1/controls/kill-switch", json={"enabled": False},
+                            headers={"If-Match": str(kill_state["version"]),
+                                     "Idempotency-Key": f"{key}-clear"})
+        assert replay.status_code == 200 and replay.json()["replayed"] is True
+        conflict = client.put("/api/v1/controls/kill-switch",
+                              json={"enabled": False, "rationale": "changed"},
+                              headers={"If-Match": str(kill_state["version"]),
+                                       "Idempotency-Key": f"{key}-clear"})
+        assert conflict.status_code == 409
+
+        run = client.post("/api/v1/runs",
+                          json={"dataset_ref": "corrected/scenario-A.compact.json"},
+                          headers={"Idempotency-Key": key}).json()
+        incident_id = run["incident_id"]
+        ver = client.get(f"/api/v1/incidents/{incident_id}").json()["version"]
+        moved = client.patch(f"/api/v1/incidents/{incident_id}",
+                             json={"lifecycle": "ATTRIBUTING"},
+                             headers={"If-Match": str(ver), "Idempotency-Key": f"{key}-tr"})
+        assert moved.status_code == 200
+        ctrl = client.post(f"/api/v1/incidents/{incident_id}/control",
+                           json={"level": "L2"},
+                           headers={"If-Match": str(moved.json()["version"]),
+                                    "Idempotency-Key": f"{key}-ctrl"})
+        assert ctrl.status_code == 200
+        refused = client.post(f"/api/v1/incidents/{incident_id}/actions", json={
+            "plan_id": "p", "plan_version": 1, "action_id": "a", "target": "ledger",
+            "operation": "open_revert_pr", "args": {}, "target_revision": "r",
+            "policy_version": "v", "evidence_refs": ["MET-A1"],
+        }, headers={"If-Match": str(ctrl.json()["version"]), "Idempotency-Key": f"{key}-act"})
+        assert refused.status_code == 409
+        assert refused.json()["error"] == "SAFETY_GUARD_UNAVAILABLE"
+    finally:
+        kv = PostgresAuthorization().get_kill_state()["version"]
+        PostgresAuthorization().kill(lead, True, kv, f"{key}-restore")
+        with _connect() as conn, conn.cursor() as cur:
+            cur.execute("DELETE FROM platform_audit.reservations WHERE scope_key = 'platform:kill' "
+                        "AND idempotency_key IN (%s,%s)", (f"{key}-clear", f"{key}-restore"))
+            if incident_id:
+                cur.execute("DELETE FROM platform_audit.refusal_audit WHERE incident_id = %s", (incident_id,))
+                cur.execute("DELETE FROM platform_audit.action_admissions WHERE incident_id = %s", (incident_id,))
+                cur.execute("DELETE FROM platform_audit.reservations WHERE scope_key IN (%s,%s,%s,%s)",
+                            ("replay-intake", f"pipeline:{incident_id}",
+                             f"transition:{incident_id}", f"control:{incident_id}"))
+                cur.execute("DELETE FROM platform_audit.events WHERE stream_id = %s", (incident_id,))
+                cur.execute("DELETE FROM platform_audit.streams WHERE stream_id = %s", (incident_id,))

@@ -98,3 +98,74 @@ CREATE TABLE IF NOT EXISTS platform_audit.outbox (
     worker_id text,
     UNIQUE (destination, delivery_key)
 );
+
+-- Step 8 safety state. The singleton row serializes kill changes and admissions.
+CREATE TABLE IF NOT EXISTS platform_audit.safety_control (
+    id boolean PRIMARY KEY DEFAULT true CHECK (id),
+    kill_enabled boolean NOT NULL DEFAULT true,
+    version bigint NOT NULL DEFAULT 0
+);
+INSERT INTO platform_audit.safety_control (id) VALUES (true) ON CONFLICT DO NOTHING;
+
+CREATE TABLE IF NOT EXISTS platform_audit.safety_decisions (
+    incident_id text NOT NULL,
+    action_digest text NOT NULL,
+    plan_version bigint NOT NULL,
+    approved_incident_version bigint NOT NULL,
+    decision text NOT NULL,
+    actor_subject text NOT NULL,
+    expires_at timestamptz,
+    PRIMARY KEY (incident_id, action_digest)
+);
+
+CREATE TABLE IF NOT EXISTS platform_audit.action_admissions (
+    incident_id text NOT NULL,
+    idempotency_key text NOT NULL,
+    payload_digest text NOT NULL,
+    admitted_at timestamptz NOT NULL DEFAULT now(),
+    status text NOT NULL CHECK (status IN ('reserved', 'refused')),
+    reason text,
+    PRIMARY KEY (incident_id, idempotency_key)
+);
+CREATE INDEX IF NOT EXISTS action_admissions_hour_idx
+    ON platform_audit.action_admissions (admitted_at) WHERE status = 'reserved';
+
+CREATE TABLE IF NOT EXISTS platform_audit.refusal_audit (
+    attempt_id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    incident_id text,
+    command_type text NOT NULL,
+    actor_subject text NOT NULL,
+    idempotency_key text,
+    reason text NOT NULL,
+    detail text,
+    recorded_at timestamptz NOT NULL DEFAULT now()
+);
+
+-- Step 9 worker execution ledger and heartbeats.
+CREATE TABLE IF NOT EXISTS platform_audit.outbox_executions (
+    outbox_id text PRIMARY KEY REFERENCES platform_audit.outbox(id) ON DELETE CASCADE,
+    incident_id text NOT NULL,
+    effect_key text NOT NULL UNIQUE,
+    execution_mode text NOT NULL CHECK (execution_mode IN ('simulated')),
+    status text NOT NULL CHECK (
+        status IN ('queued', 'admitted', 'applied', 'reconciled', 'compensated',
+                   'retry_scheduled', 'refused', 'failed', 'ambiguous')
+    ),
+    attempts integer NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+    last_fence bigint NOT NULL DEFAULT 0 CHECK (last_fence >= 0),
+    admitted_at timestamptz,
+    provider_ref text,
+    failure_reason text,
+    reconciled_at timestamptz,
+    updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS platform_audit.worker_heartbeats (
+    worker_id text PRIMARY KEY,
+    started_at timestamptz NOT NULL DEFAULT now(),
+    last_heartbeat_at timestamptz NOT NULL DEFAULT now(),
+    status text NOT NULL CHECK (status IN ('running', 'stopped')),
+    processed_count bigint NOT NULL DEFAULT 0 CHECK (processed_count >= 0),
+    failed_count bigint NOT NULL DEFAULT 0 CHECK (failed_count >= 0),
+    last_error text
+);
