@@ -11,6 +11,7 @@ import {
 import { AutonomyControls } from "./components/AutonomyControls.tsx";
 import type { NavSection } from "./components/Layout.tsx";
 import { AppShell } from "./features/shell/AppShell.tsx";
+import { StateMessage } from "./features/command-desk/components/shared/StateMessage.tsx";
 import { ArchitecturePage } from "./features/architecture/ArchitecturePage.tsx";
 import { SessionPanel } from "./features/session/SessionPanel.tsx";
 import { SignInDialog } from "./features/session/SignInDialog.tsx";
@@ -25,7 +26,7 @@ import { RunScenarioPage } from "./features/scenarios/RunScenarioPage.tsx";
 import { normalizeApiError } from "./state/deskStore.ts";
 
 const PlatformHealthPage = lazy(async () => ({ default: (await import("./pages/PlatformHealthPage.tsx")).PlatformHealthPage }));
-const ReviewLearningPage = lazy(async () => ({ default: (await import("./pages/ReviewLearningPage.tsx")).ReviewLearningPage }));
+const ReviewLearningPage = lazy(async () => ({ default: (await import("./features/review/ReviewPage.tsx")).ReviewPage }));
 
 const SECTION_META: Record<NavSection, { title: string; subtitle: string }> = {
   desk: { title: "Incident Command Desk", subtitle: "Triage incidents and review the next safe action." },
@@ -192,7 +193,7 @@ export default function App() {
           void loadBootstrapState();
         }}
       />
-      {activeSection === "review" || activeSection === "platform" ? (
+      {activeSection === "platform" ? (
         <div className="mx-auto mb-6 max-w-[1220px]">
           <h1 className="text-3xl font-extrabold tracking-tight">{meta.title}</h1>
           <p className="mt-2 text-base text-muted-foreground">{meta.subtitle}</p>
@@ -246,9 +247,11 @@ export default function App() {
 
       {activeSection === "review" ? (
         <>
-          {reviewListLoading ? <LoadingState label="Loading incidents for review..." /> : null}
-          {reviewListError ? <ErrorBanner {...reviewListError} onRetry={() => setReviewRefresh((n) => n + 1)} /> : null}
-          <Suspense fallback={<LoadingState label="Opening Review & Learning..." />}>
+          {reviewListLoading ? <StateMessage kind="loading" title="Loading incidents…" className="mx-auto mb-4 max-w-[1220px]" /> : null}
+          {reviewListError ? (
+            <StateMessage kind="error" title={reviewListError.message} description={reviewListError.detail} onRetry={() => setReviewRefresh((n) => n + 1)} className="mx-auto mb-4 max-w-[1220px]" />
+          ) : null}
+          <Suspense fallback={<StateMessage kind="loading" title="Opening review…" className="mx-auto max-w-[1220px]" />}>
             <ReviewLearningPage
               key={`${dataMode}:${selectedIncidentId ?? "default"}`}
               client={client}
