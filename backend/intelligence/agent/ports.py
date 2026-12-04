@@ -19,6 +19,7 @@ from backend.contracts import (
     RunContext,
     SafetySnapshot,
 )
+from backend.intelligence.agent.models import ApprovalCheckpoint
 
 
 class AgentDependencyError(ValueError):
@@ -70,6 +71,9 @@ class ToolRuntimeContext:
     expected_version: int | None = None
     safety_snapshot: SafetySnapshot | None = None
     policy: Mapping[str, Any] = field(default_factory=lambda: MappingProxyType({}))
+    policy_version: str | None = None
+    kill_version: int | None = None
+    approval_checkpoint: ApprovalCheckpoint | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.run_context, RunContext):
@@ -82,4 +86,18 @@ class ToolRuntimeContext:
             raise AgentDependencyError("kill_switch_active must be a boolean.")
         if not isinstance(self.policy, Mapping):
             raise AgentDependencyError("policy must be a mapping.")
+        if self.policy_version is not None and (
+            not isinstance(self.policy_version, str) or not self.policy_version.strip()
+        ):
+            raise AgentDependencyError("policy_version must be a non-empty string when provided.")
+        if self.kill_version is not None and (
+            isinstance(self.kill_version, bool)
+            or not isinstance(self.kill_version, int)
+            or self.kill_version < 0
+        ):
+            raise AgentDependencyError("kill_version must be a non-negative integer when provided.")
+        if self.approval_checkpoint is not None and not isinstance(
+            self.approval_checkpoint, ApprovalCheckpoint
+        ):
+            raise AgentDependencyError("approval_checkpoint must be an ApprovalCheckpoint.")
         object.__setattr__(self, "policy", MappingProxyType(dict(self.policy)))

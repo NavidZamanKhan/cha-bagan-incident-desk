@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import os
+import time
 from pathlib import Path
 from uuid import uuid4
 
@@ -359,10 +360,18 @@ def test_gitops_compensation_pre_merge_post_merge_and_conflict_refusal():
             assert pr_receipt.provider_ref
             pr_num = int(pr_receipt.provider_ref.split(":", 1)[1].split("@", 1)[0])
             # Merge directly in this isolated compensation test repo (no branch protection here).
-            assert client.post(
-                f"/repos/{repo}/pulls/{pr_num}/merge",
-                headers=admin_headers, json={"Do": "merge"},
-            ).status_code == 200
+            # Wait briefly for Gitea's background mergeability check after PR creation.
+            merge_status = 0
+            for _ in range(15):
+                merge_resp = client.post(
+                    f"/repos/{repo}/pulls/{pr_num}/merge",
+                    headers=admin_headers, json={"Do": "merge"},
+                )
+                merge_status = merge_resp.status_code
+                if merge_status == 200:
+                    break
+                time.sleep(0.2)
+            assert merge_status == 200
 
             undo_key = f"undo-{eff_merged}"
             comp = adapter.undo(pr_receipt, undo_key, ctx)

@@ -31,6 +31,7 @@ from backend.adapters.remediation.simulated import (
     AmbiguousEffectError,
     PreEffectTransientError,
 )
+from backend.adapters.telemetry.runtime import current_correlation_id, observed
 from backend.contracts import (
     Actor,
     CommandRequest,
@@ -143,7 +144,7 @@ class RemediationSagaCoordinator:
             as_of=datetime.now(UTC).isoformat(),
             config_version="step11-saga",
             adapter_profile=self.execution_mode,
-            correlation_id=saga_id,
+            correlation_id=current_correlation_id() or saga_id,
         )
 
     def _check_authorization(
@@ -172,6 +173,7 @@ class RemediationSagaCoordinator:
                 return False, f"GUARD_{trace.effective_decision.value.upper()}"
         return True, None
 
+    @observed("saga.simulated")
     def run_simulated_saga(
         self,
         saga_id: str,
@@ -367,6 +369,7 @@ class RemediationSagaCoordinator:
             fence=fence, outbox_id=outbox_id, worker_id=worker_id,
         )
 
+    @observed("saga.gitops")
     def run_gitops_saga(
         self,
         saga_id: str,
@@ -618,6 +621,7 @@ class RemediationSagaCoordinator:
         )
         return SagaRunResult(self.store.load_saga(saga_id), self.store.list_steps(saga_id), not ok)
 
+    @observed("saga.compensate")
     def compensate(
         self,
         saga_id: str,

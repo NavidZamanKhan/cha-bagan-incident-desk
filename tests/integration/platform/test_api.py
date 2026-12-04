@@ -167,7 +167,7 @@ def test_http_authorization_kill_switch_and_fail_closed_actions():
             "policy_version": "v", "evidence_refs": ["MET-A1"],
         }, headers={"If-Match": str(ctrl.json()["version"]), "Idempotency-Key": f"{key}-act"})
         assert refused.status_code == 409
-        assert refused.json()["error"] == "SAFETY_GUARD_UNAVAILABLE"
+        assert refused.json()["error"] == "SAFETY_HOLD"
     finally:
         kv = PostgresAuthorization().get_kill_state()["version"]
         PostgresAuthorization().kill(lead, True, kv, f"{key}-restore")

@@ -20,13 +20,25 @@ from typing import Any
 from uuid import uuid4
 
 from backend.adapters.persistence._postgres import PostgresAuditStore, _install_schema
-from backend.adapters.persistence.authorization import OutboxAdmission, PostgresAuthorization
+from backend.adapters.persistence.authorization import (
+    OutboxAdmission,
+    PostgresAuthorization,
+    configure_trace_hooks,
+)
 from backend.adapters.persistence.saga import PostgresSagaStore
 from backend.adapters.remediation.simulated import (
     AUTHORITATIVE_NOT_FOUND,
     AmbiguousEffectError,
     PersistentSimulatedRemediation,
     PreEffectTransientError,
+)
+from backend.adapters.telemetry.runtime import (
+    configure_telemetry,
+    current_correlation_id,
+    current_trace_id,
+    current_traceparent,
+    observed,
+    telemetry,
 )
 from backend.application.intake import project_incident
 from backend.contracts import (
@@ -82,6 +94,8 @@ class OutboxWorker:
     ) -> None:
         if not getattr(provider, "simulated", False):
             raise ValueError("Real remediation providers remain disabled in Step 9")
+        configure_telemetry()
+        configure_trace_hooks(current_correlation_id, current_trace_id, current_traceparent)
         self.store = store
         self.ledger = ledger
         self.provider = provider
@@ -106,7 +120,7 @@ class OutboxWorker:
             as_of=datetime.now(UTC).isoformat(),
             config_version="step9-simulated",
             adapter_profile="simulated-remediation",
-            correlation_id=admission.outbox_id,
+            correlation_id=admission.correlation_id or admission.outbox_id,
         )
 
     def _base_payload(self, admission: OutboxAdmission, fence: int, **extra: Any) -> dict[str, Any]:
@@ -133,6 +147,7 @@ class OutboxWorker:
             last_error=last_error,
         )
 
+    @observed("worker")
     def run_once(self) -> WorkerStepResult:
         self.heartbeat(status="running")
         claim = self.store.claim_outbox(self.worker_id, self.lease_seconds)
@@ -167,7 +182,10 @@ class OutboxWorker:
             payload=dict(admission.command_payload or {}),
         )
         try:
-            receipt = self.provider.execute(command, admission.effect_key, fence, ctx)
+            with telemetry().span("platform.worker.effect", admission.traceparent) as span:
+                if span is not None and admission.correlation_id:
+                    span.set_attribute("cha_bagan.correlation_id", admission.correlation_id)
+                receipt = self.provider.execute(command, admission.effect_key, fence, ctx)
         except PreEffectTransientError as exc:
             return self._handle_safe_pre_effect_failure(admission, fence, actor, idem_key, str(exc))
         except AmbiguousEffectError as exc:
@@ -400,8 +418,10 @@ def main(argv: list[str] | None = None) -> int:
             worker.run_once()
         finally:
             worker.heartbeat(status="stopped")
+            telemetry().flush()
         return 0
     worker.run_forever(poll_interval=args.poll_interval, max_cycles=args.max_cycles)
+    telemetry().flush()
     return 0
 
 

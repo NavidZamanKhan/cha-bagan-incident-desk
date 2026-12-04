@@ -96,6 +96,14 @@ export interface StatusBadgeProps {
   tone?: BadgeTone;
 }
 
+const TONE_GLYPH: Record<BadgeTone, string> = {
+  critical: "!",
+  warning: "▲",
+  success: "✓",
+  info: "●",
+  neutral: "·",
+};
+
 export function StatusBadge({
   label,
   category = "generic",
@@ -107,6 +115,7 @@ export function StatusBadge({
 
   return (
     <span className={`status-badge tone-${resolvedTone}`}>
+      <span aria-hidden="true">{TONE_GLYPH[resolvedTone]}</span>
       {prefix ? <span className="status-badge-prefix">{prefix}:</span> : null}
       <span>{displayLabel}</span>
     </span>

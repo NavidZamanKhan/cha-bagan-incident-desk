@@ -22,7 +22,7 @@ def snapshot_from_fixture(scenario, level=AutonomyLevel.L3):
     is_human = latest["author"] in humans if humans else latest["author"].endswith("@kolapata.example")
     pattern = ctx.get("declared_emergency_pattern", "^EMERGENCY-")
     ctl = next((c for c in ctx.get("controllers", []) if c.get("path") == latest["repository"]), None)
-    state = "none" if ctl is None else f"{ctl['name']}:{'self_heal' if ctl.get('self_heal') else 'auto_sync'}"
+    state = None if ctl is None else f"{ctl['name']}:{'self_heal' if ctl.get('self_heal') else 'auto_sync'}"
     return SafetySnapshot(
         incident_id=f"inc-{scenario}", incident_version=1, target=TARGET,
         target_revision=latest["commit_sha"], controller_state=state, actor=AGENT,
@@ -136,3 +136,8 @@ def test_parse_controller_state():
     assert not parse_controller_state("argocd:auto_sync").self_heal
     assert not parse_controller_state(None).known
     assert parse_controller_state("none").known
+
+def test_unknown_controller_holds_even_git_pr():
+    snap = replace(snapshot_from_fixture("G"), controller_state=None)
+    t = evaluate_guards(action(op=ActionOperation.OPEN_REVERT_PR), snap, {})
+    assert by_id(t, "self_heal").outcome is GuardOutcome.HOLD
