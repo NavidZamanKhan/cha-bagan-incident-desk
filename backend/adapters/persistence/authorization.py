@@ -347,18 +347,7 @@ class PostgresAuthorization:
             if cur.fetchone() is None:
                 return "INVALID_TRANSITION"
         elif destination is LifecycleState.RESOLVED:
-            cur.execute(
-                "SELECT body->>'event_type' FROM platform_audit.events "
-                "WHERE stream_id = %s AND body->>'event_type' IN "
-                "('recovery_verified', 'verification_failed', 'incident_reopened') "
-                "ORDER BY stream_version DESC LIMIT 1",
-                (incident_id,),
-            )
-            latest = cur.fetchone()
-            if latest is None or latest[0] != "recovery_verified":
-                return "VERIFICATION_REQUIRED"
-            if not str(payload.get("rationale", "")).strip():
-                return "VERIFICATION_REQUIRED"
+            return "VERIFICATION_REQUIRED"  # Resolution requires close_incident's provenance check.
         if (
             (source is LifecycleState.RESOLVED and destination is LifecycleState.ATTRIBUTING)
             or (source is LifecycleState.ESCALATED and destination is LifecycleState.PLANNING)
