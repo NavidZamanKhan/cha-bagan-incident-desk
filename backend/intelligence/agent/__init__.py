@@ -12,6 +12,12 @@ from backend.intelligence.agent.config import (
     default_fail_closed_config,
     load_agent_config,
 )
+from backend.intelligence.agent.loop import (
+    AgentLoop,
+    MAX_RAW_REPLY_BYTES,
+    ParsedModelReply,
+    parse_model_reply,
+)
 from backend.intelligence.agent.models import (
     AgentRunState,
     AgentStopReason,
@@ -30,12 +36,20 @@ from backend.intelligence.agent.tools import (
     ToolRegistry,
     ToolSpec,
 )
+from backend.intelligence.agent.trajectory import (
+    REDACTED,
+    build_trajectory_step,
+    redact_arguments,
+    redact_text,
+    summarize_reasoning,
+)
 
 __all__ = [
     "AgentConfig",
     "AgentConfigError",
     "AgentDependencies",
     "AgentDependencyError",
+    "AgentLoop",
     "AgentRunState",
     "AgentStopReason",
     "ApprovalPolicy",
@@ -43,6 +57,9 @@ __all__ = [
     "BudgetUsage",
     "DEFAULT_TOOL_SPECS",
     "LlmSettings",
+    "MAX_RAW_REPLY_BYTES",
+    "ParsedModelReply",
+    "REDACTED",
     "RESERVED_ARGUMENT_KEYS",
     "ReasoningSettings",
     "ToolAllowlist",
@@ -52,6 +69,11 @@ __all__ = [
     "ToolRuntimeContext",
     "ToolSpec",
     "VALID_REASONING_ADAPTERS",
+    "build_trajectory_step",
     "default_fail_closed_config",
     "load_agent_config",
+    "parse_model_reply",
+    "redact_arguments",
+    "redact_text",
+    "summarize_reasoning",
 ]
