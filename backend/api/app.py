@@ -44,6 +44,11 @@ from backend.adapters.telemetry.runtime import (
     current_trace_id,
     current_traceparent,
 )
+from backend.adapters.telemetry.synthetic_generator import (
+    EDGE_SERVICE,
+    SyntheticValidationError,
+    synthetic_catalog,
+)
 from backend.adapters.verification.live_queries import (
     LokiRequestLogQuery,
     PrometheusRequestMetricsQuery,
@@ -69,6 +74,7 @@ from backend.application.postfix_live import LivePostFixSource, receipt_binding_
 from backend.application.safety_context import build_safety_snapshot, planned_action_from_command
 from backend.application.sli_bridge import build_signals_sli_callables
 from backend.application.slo_config import load_raw_slo_config
+from backend.application.synthetic import SyntheticIncidentService, SyntheticRunRegistry
 from backend.application.verification import (
     HoldPolicy,
     PostFixEvidence,
@@ -122,6 +128,16 @@ class ReplayRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     dataset_ref: str
     reading: RunReading = RunReading.CORRECTED
+
+
+class SyntheticIncidentRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    target_service: str = Field(min_length=1, max_length=128)
+    mechanism: str = Field(min_length=1, max_length=128)
+    request_volume: int
+    failure_rate: float
+    duration_s: int
+    seed: int | None = None
 
 
 class DecisionRequest(BaseModel):
@@ -329,13 +345,43 @@ def create_app(
     effective_subjects = trusted_subjects | (identities.subjects if identities else frozenset())
     if resolved_agent_runner is not None:
         effective_subjects |= frozenset({"agent-local"})
+    def _resolve_run_payload(
+        run: Run,
+        intake_event: EventEnvelope | None = None,
+    ) -> tuple[dict[str, Any], str, str, str]:
+        if run.adapter_profile == "synthetic-generated":
+            event_obj = intake_event or audit_store.find_run_event(run.id)
+            if event_obj is None:
+                raise HTTPException(404, {
+                    "error": ErrorCode.SOURCE_UNAVAILABLE.value,
+                    "message": "Synthetic run intake event unavailable",
+                    "detail": f"Run {run.id} intake event was not found in AuditStore",
+                })
+            try:
+                telemetry, src_hash = app.state.synthetic_service.resolve_telemetry(run, event_obj)
+            except LookupError as exc:
+                raise HTTPException(404, {
+                    "error": ErrorCode.SOURCE_UNAVAILABLE.value,
+                    "message": "Synthetic run telemetry unavailable",
+                    "detail": str(exc),
+                }) from exc
+            except ValueError as exc:
+                raise HTTPException(409, {
+                    "error": ErrorCode.SOURCE_UNAVAILABLE.value,
+                    "message": "Synthetic telemetry hash mismatch",
+                    "detail": str(exc),
+                }) from exc
+            return telemetry, src_hash, "synthetic_generated", "synthetic-generated"
+        fixture_data, src_hash = _fixture(run.dataset_ref)
+        return fixture_data, src_hash, "fixture", "fixture-corrected"
+
     def snapshot_for_action(command: CommandRequest, actor: Actor):
         events = audit_store.read(command.incident_id or "")
         if not events:
             return None
         try:
             run = run_from_event(events[0])
-            fixture, source_hash = _fixture(run.dataset_ref)
+            fixture, source_hash, _, _ = _resolve_run_payload(run, events[0])
             if source_hash != run.source_hash:
                 return None
             approvals, recent = (
@@ -445,6 +491,15 @@ def create_app(
     if selected_profile not in profiles:
         raise ValueError(f"Unknown pipeline profile: {selected_profile}")
     app.state.pipeline_profile = selected_profile
+    app.state.synthetic_registry = SyntheticRunRegistry()
+    app.state.synthetic_service = SyntheticIncidentService(
+        audit_store,
+        app.state.synthetic_registry,
+        slo_policy=slo_policy,
+        slo_version=slo_version,
+        alert_service=app.state.alert_service,
+        store_mode=app.state.store_mode,
+    )
     app.add_middleware(
         CORSMiddleware,
         allow_origins=("http://localhost:5173", "http://127.0.0.1:5173"),
@@ -487,6 +542,82 @@ def create_app(
              "dataset_ref": f"corrected/{item['file']}"}
             for item in catalog["scenarios"]
         ]}
+
+    @app.get("/api/v1/synthetic/catalog")
+    def get_synthetic_catalog():
+        return synthetic_catalog()
+
+    @app.post(
+        "/api/v1/synthetic/incidents",
+        status_code=202,
+        dependencies=[Depends(HTTPBearer(auto_error=False))],
+        responses={
+            403: {"description": "Trusted actor required"},
+            409: {"description": "Idempotency conflict"},
+            422: {"description": "Invalid synthetic parameters"},
+        },
+    )
+    def generate_synthetic_incident(
+        body: SyntheticIncidentRequest,
+        request: Request,
+        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    ):
+        actor = trusted_actor(request)
+        require_scope(actor, Scope(environment="synthetic-generated", service=EDGE_SERVICE))
+        if idempotency_key is not None and (not idempotency_key.strip() or len(idempotency_key) > 256):
+            return error_response(
+                422,
+                ErrorCode.INVALID_FIELD,
+                "Invalid Idempotency-Key",
+                "Idempotency-Key must be a non-empty string up to 256 characters",
+            )
+
+        def _snapshot_for_pipeline(
+            inc_id: str,
+            run_obj: Run,
+            telemetry_dict: dict[str, Any],
+            ev_tuple: tuple[EventEnvelope, ...],
+        ):
+            revs = telemetry_dict.get("config_revisions") or ()
+            rev = revs[0] if revs and isinstance(revs[0], dict) else None
+            if rev is None or not ev_tuple:
+                return None
+            cmd = CommandRequest(
+                command_type="open_revert_pr",
+                incident_id=inc_id,
+                run_id=run_obj.id,
+                payload={
+                    "target": rev.get("object_name") or rev.get("target"),
+                    "target_revision": rev.get("commit_sha") or rev.get("revision"),
+                    "evidence_refs": list(ev_tuple[0].evidence_refs[:1]),
+                },
+            )
+            return build_safety_snapshot(
+                cmd,
+                actor,
+                run_obj,
+                ev_tuple,
+                telemetry_dict,
+                app.state.auth_ledger.get_autonomy_level(inc_id),
+                app.state.auth_ledger.get_kill_state(),
+            )
+
+        try:
+            return app.state.synthetic_service.generate_incident(
+                body.model_dump(),
+                actor=actor,
+                components=profiles[selected_profile],
+                idempotency_key=idempotency_key,
+                bind_run_queries=(pipeline_profiles is None or selected_profile == "signals_real"),
+                safety_snapshot_factory=_snapshot_for_pipeline,
+            )
+        except SyntheticValidationError as exc:
+            return error_response(
+                422,
+                ErrorCode.INVALID_FIELD,
+                "Invalid synthetic generation parameters",
+                str(exc),
+            )
 
     @app.post("/api/v1/runs", status_code=202)
     def start_run(
@@ -557,6 +688,7 @@ def create_app(
             raise HTTPException(404, "Run not found")
         return {**jsonable_encoder(run_from_event(event)),
                 "incident_id": event.stream_id, "provisional": True,
+                "provenance": event.payload.get("provenance", "fixture"),
                 "pipeline": pipeline_progress(store.read(event.stream_id)),
                 "store_mode": app.state.store_mode}
 
@@ -621,15 +753,22 @@ def create_app(
         if not events:
             raise HTTPException(404, "Incident not found")
         run = run_from_event(events[0])
-        fixture, source_hash = _fixture(run.dataset_ref)
+        payload, source_hash, provenance, _ = _resolve_run_payload(run, events[0])
         if source_hash != run.source_hash:
             raise HTTPException(409, {"error": ErrorCode.SOURCE_UNAVAILABLE.value,
-                                      "message": "Fixture changed since replay intake",
+                                      "message": "Telemetry source changed since replay intake",
                                       "detail": "Source hash differs from the persisted run"})
-        queries = build_fixture_queries(fixture, run.dataset_ref)
+        base_queries = build_fixture_queries(payload, run.dataset_ref)
+        queries = Queries(
+            metrics=base_queries.metrics,
+            logs=base_queries.logs,
+            traces=base_queries.traces,
+            changes=FixtureChangeEventAdapter.from_fixture_dict(payload),
+        )
+        env_name = "synthetic-generated" if provenance == "synthetic_generated" else "fixture-replay"
         run_context = RunContext(
             run_id=run.id,
-            scope=Scope(environment="fixture-replay"),
+            scope=Scope(environment=env_name, service=events[0].payload.get("service")),
             as_of=run.original_window.end,
             config_version=run.config_version,
             adapter_profile=run.adapter_profile,
@@ -654,23 +793,23 @@ def create_app(
         if event is None:
             raise HTTPException(404, "Evidence not found")
         run = run_from_event(event)
-        fixture, source_hash = _fixture(run.dataset_ref)
+        payload, source_hash, provenance, adapter_name = _resolve_run_payload(run, event)
         if source_hash != run.source_hash:
             raise HTTPException(409, {"error": ErrorCode.SOURCE_UNAVAILABLE.value,
-                                      "message": "Fixture changed since replay intake",
+                                      "message": "Telemetry source changed since replay intake",
                                       "detail": "Source hash differs from the persisted run"})
-        metric = next((item for item in fixture["metric_series"] if item["id"] == metric_id), None)
+        metric = next((item for item in payload["metric_series"] if item["id"] == metric_id), None)
         if metric is None:
             raise HTTPException(404, "Evidence not found")
         evidence_ref = EvidenceRef(
             id=ref, run_id=run_id, kind=EvidenceKind.METRIC,
             entity_ref=metric["labels"].get("service", metric["name"]),
-            source_ref=f"fixture:{run.dataset_ref}#metric_series/{metric_id}",
-            raw_digest=canonical_payload_digest(metric), adapter="fixture-corrected",
+            source_ref=f"{provenance}:{run.dataset_ref}#metric_series/{metric_id}",
+            raw_digest=canonical_payload_digest(metric), adapter=adapter_name,
             quality=DataQuality.MEASURED,
             window=TimeWindow(metric["window_start"], metric["window_end"]),
         )
-        return {**jsonable_encoder(evidence_ref), "raw": metric, "provenance": "fixture"}
+        return {**jsonable_encoder(evidence_ref), "raw": metric, "provenance": provenance}
 
     def trusted_actor(request: Request) -> Actor:
         actor = actor_provider(request) if actor_provider else None

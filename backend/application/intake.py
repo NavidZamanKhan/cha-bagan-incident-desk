@@ -156,7 +156,14 @@ def project_incident(events: tuple[EventEnvelope, ...]) -> IncidentView:
         decision=decision,
         severity=severity,
         severity_reason=severity_reason or sev_reason,
-        scope=Scope(environment="fixture-replay", service=first.payload.get("service")),
+        scope=Scope(
+            environment=(
+                "synthetic-generated"
+                if first.payload.get("provenance") == "synthetic_generated"
+                else "fixture-replay"
+            ),
+            service=first.payload.get("service"),
+        ),
         impact=impact,
         sli_refs=sli_refs,
         attribution=attribution,
@@ -179,13 +186,20 @@ class ReplayIntake:
         key: str,
         metric_ids: tuple[str, ...],
         service: str | None = None,
+        provenance: str = "fixture",
+        idempotency_payload: dict[str, Any] | None = None,
+        synthetic_params: dict[str, Any] | None = None,
     ) -> tuple[Run, str, bool]:
-        digest = canonical_payload_digest({
-            "dataset_ref": run.dataset_ref,
-            "reading": run.reading.value,
-            "source_hash": run.source_hash,
-            "config_version": run.config_version,
-        })
+        digest = canonical_payload_digest(
+            idempotency_payload
+            if idempotency_payload is not None
+            else {
+                "dataset_ref": run.dataset_ref,
+                "reading": run.reading.value,
+                "source_hash": run.source_hash,
+                "config_version": run.config_version,
+            }
+        )
         previous = self.store.lookup_command("replay-intake", key)
         if previous is not None:
             if previous.payload_digest != digest:
@@ -196,6 +210,21 @@ class ReplayIntake:
 
         incident_id = f"inc-{run.id}"
         now = datetime.now(UTC).isoformat()
+        intake_payload: dict[str, Any] = {
+            "run": {
+                "id": run.id, "dataset_ref": run.dataset_ref, "reading": run.reading.value,
+                "source_hash": run.source_hash, "clock_mode": run.clock_mode.value,
+                "original_window": vars(run.original_window), "mapped_window": vars(run.mapped_window),
+                "adapter_profile": run.adapter_profile, "config_version": run.config_version,
+                "status": run.status.value, "seed": run.seed,
+            },
+            "service": service,
+            "provenance": provenance,
+            "provisional": True,
+            "trace_id": current_trace_id(),
+        }
+        if synthetic_params is not None:
+            intake_payload["synthetic_params"] = dict(synthetic_params)
         event = EventEnvelope(
             event_id=f"evt-{uuid4()}", stream_id=incident_id, stream_version=1,
             event_type=EventType.INCIDENT_DETECTED, schema_version=1,
@@ -204,14 +233,7 @@ class ReplayIntake:
             entity_id=incident_id, correlation_id=current_correlation_id() or run.id,
             run_id=run.id,
             evidence_refs=tuple(f"ev-{run.id}-metric-{item}" for item in metric_ids),
-            payload={"run": {
-                "id": run.id, "dataset_ref": run.dataset_ref, "reading": run.reading.value,
-                "source_hash": run.source_hash, "clock_mode": run.clock_mode.value,
-                "original_window": vars(run.original_window), "mapped_window": vars(run.mapped_window),
-                "adapter_profile": run.adapter_profile, "config_version": run.config_version,
-                "status": run.status.value, "seed": run.seed,
-            }, "service": service, "provenance": "fixture", "provisional": True,
-                "trace_id": current_trace_id()},
+            payload=intake_payload,
         )
         reservation = CommandReservation(
             scope_key="replay-intake", idempotency_key=key, payload_digest=digest,
