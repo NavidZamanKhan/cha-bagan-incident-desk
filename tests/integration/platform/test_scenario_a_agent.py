@@ -184,6 +184,8 @@ def test_scenario_a_end_to_end_kill_l0_readonly_then_l2_proposals_and_human_appr
             cur.execute("DELETE FROM platform_audit.reservations WHERE scope_key = 'platform:kill' "
                         "AND idempotency_key IN (%s,%s)", (f"{key}-clear", f"{key}-restore"))
             if incident_id:
+                cur.execute("DELETE FROM platform_audit.notification_deliveries WHERE incident_id = %s", (incident_id,))
+                cur.execute("DELETE FROM platform_audit.platform_alerts WHERE incident_id = %s", (incident_id,))
                 cur.execute("DELETE FROM platform_audit.safety_decisions WHERE incident_id = %s", (incident_id,))
                 cur.execute("DELETE FROM platform_audit.reservations WHERE scope_key IN (%s,%s,%s,%s,%s,%s)",
                             ("replay-intake", f"pipeline:{incident_id}", f"control:{incident_id}",
@@ -273,6 +275,8 @@ def test_real_merged_agent_loop_and_signals_real_pipeline_on_scenario_a(monkeypa
             cur.execute("DELETE FROM platform_audit.reservations WHERE scope_key = 'platform:kill' "
                         "AND idempotency_key IN (%s,%s)", (f"{key}-clear", f"{key}-restore"))
             if incident_id:
+                cur.execute("DELETE FROM platform_audit.notification_deliveries WHERE incident_id = %s", (incident_id,))
+                cur.execute("DELETE FROM platform_audit.platform_alerts WHERE incident_id = %s", (incident_id,))
                 cur.execute("DELETE FROM platform_audit.reservations WHERE scope_key IN (%s,%s,%s,%s,%s)",
                             ("replay-intake", f"pipeline:{incident_id}", f"control:{incident_id}",
                              f"proposal:{incident_id}", f"agent-step:{incident_id}"))

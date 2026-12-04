@@ -9,6 +9,7 @@ from collections.abc import Callable, Mapping
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from pathlib import Path
+from time import perf_counter
 from typing import Annotated, Literal
 from uuid import uuid4
 
@@ -19,22 +20,45 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from starlette.exceptions import HTTPException as StarletteHTTPException
-from starlette.responses import JSONResponse
+from starlette.responses import JSONResponse, Response
 
+from backend.adapters.notification.local import LocalSinkNotification
 from backend.adapters.persistence._postgres import PostgresAuditStore
-from backend.adapters.persistence.authorization import MemoryAuthorization, PostgresAuthorization
+from backend.adapters.persistence.authorization import (
+    MemoryAuthorization,
+    PostgresAuthorization,
+    configure_trace_hooks,
+)
 from backend.adapters.persistence.memory import MemoryAuditStore
+from backend.adapters.persistence.notifications import (
+    MemoryAlertNotificationStore,
+    PostgresAlertNotificationStore,
+)
+from backend.adapters.telemetry.runtime import (
+    configure_telemetry,
+    correlation_scope,
+    current_correlation_id,
+    current_trace_id,
+    current_traceparent,
+)
 from backend.application.agent_bridge import (
     AgentInvestigationService,
     AgentRunnerFn,
     build_deterministic_agent_runner,
     build_fixture_queries,
 )
+from backend.application.alerts import AlertPolicy, PlatformAlertService
 from backend.application.commands import PlatformIncidentCommand
-from backend.application.intake import ReplayIntake, project_incident, run_from_event
+from backend.application.intake import (
+    ReplayIntake,
+    infer_edge_service,
+    project_incident,
+    run_from_event,
+)
 from backend.application.pipeline import PipelineComponents, PipelineOrchestrator, pipeline_progress
 from backend.application.safety_context import build_safety_snapshot, planned_action_from_command
 from backend.application.sli_bridge import build_signals_sli_callables
+from backend.application.slo_config import load_raw_slo_config
 from backend.application.verification import HoldPolicy, RecoveryVerificationService
 from backend.contracts import (
     Actor,
@@ -53,8 +77,10 @@ from backend.contracts import (
     InMemoryChangeEvent,
     InMemoryLogQuery,
     InMemoryMetricsQuery,
+    InMemoryNotification,
     InMemoryTraceQuery,
     LifecycleState,
+    Notification,
     Outcome,
     Queries,
     ReceiptStatus,
@@ -208,6 +234,8 @@ def create_app(
     agent_runner: AgentRunnerFn | None = None,
     verify_recovery: VerifyRecoveryFn | None = None,
     hold_policy: HoldPolicy | None = None,
+    notification_port: Notification | None = None,
+    alert_policy: AlertPolicy | None = None,
 ) -> FastAPI:
     configured_pg = "CHA_BAGAN_PG_PASSWORD_FILE" in os.environ
     backend = os.getenv("CHA_BAGAN_STORE_BACKEND") or ("postgres" if configured_pg else "memory")
@@ -225,10 +253,43 @@ def create_app(
         yield
 
     app = FastAPI(title="Cha-Bagan Incident Desk", version="0.1.0", lifespan=lifespan)
+    app.state.telemetry = configure_telemetry()
+    configure_trace_hooks(current_correlation_id, current_trace_id, current_traceparent)
     app.state.audit_store = audit_store
     app.state.store_mode = "postgres" if backend == "postgres" else "non-durable-memory"
+
+    @app.middleware("http")
+    async def observe_request(request: Request, call_next):
+        started = perf_counter()
+        outcome = "5xx"
+        with correlation_scope(request.headers.get("X-Correlation-ID")) as correlation_id, \
+                app.state.telemetry.span("platform.api") as span:
+            try:
+                response = await call_next(request)
+                outcome = f"{response.status_code // 100}xx"
+                if span is not None:
+                    route = request.scope.get("route")
+                    span.set_attribute("http.route", getattr(route, "path", "unmatched"))
+                    span.set_attribute("http.response.status_code", response.status_code)
+                response.headers["X-Correlation-ID"] = correlation_id
+                response.headers["X-Trace-ID"] = current_trace_id() or ""
+                return response
+            finally:
+                app.state.telemetry.record("api", outcome, perf_counter() - started)
     app.state.auth_ledger = (PostgresAuthorization() if backend == "postgres"
                              else MemoryAuthorization(audit_store))
+    app.state.alert_store = (PostgresAlertNotificationStore() if backend == "postgres"
+                             else MemoryAlertNotificationStore(audit_store))
+    app.state.notification_port = (
+        notification_port
+        if notification_port is not None
+        else (LocalSinkNotification() if backend == "postgres" else InMemoryNotification())
+    )
+    app.state.alert_service = PlatformAlertService(
+        app.state.alert_store,
+        app.state.notification_port,
+        policy=alert_policy,
+    )
     resolved_agent_runner = (
         agent_runner if agent_runner is not None else build_deterministic_agent_runner()
     )
@@ -334,6 +395,7 @@ def create_app(
                             doubles["changes"]),
         ),
     }
+    slo_policy, slo_version = load_raw_slo_config()
     signals_sli = build_signals_sli_callables()
     if signals_sli is not None:
         default_profiles["signals_real"] = PipelineComponents(
@@ -359,6 +421,13 @@ def create_app(
     @app.get("/livez")
     def livez():
         return {"status": "ok", "service": "cha-bagan-incident-desk"}
+
+    @app.get("/metrics")
+    def metrics():
+        content = app.state.telemetry.metrics_text()
+        if content is None:
+            raise HTTPException(503, "Prometheus metrics dependency unavailable")
+        return Response(content, media_type="text/plain; version=0.0.4; charset=utf-8")
 
     @app.get("/readyz")
     def readyz():
@@ -399,18 +468,19 @@ def create_app(
             id=f"run-{uuid4()}", dataset_ref=body.dataset_ref, reading=body.reading,
             source_hash=source_hash, clock_mode=ClockMode.REPLAY,
             original_window=source_window, mapped_window=source_window,
-            adapter_profile="fixture-corrected", config_version="contract-v0.1",
+            adapter_profile="fixture-corrected", config_version=slo_version,
             status=RunStatus.DEGRADED, seed=_catalog()["seed"],
         )
         key = idempotency_key or canonical_payload_digest({
             "dataset_ref": body.dataset_ref, "reading": body.reading.value,
-            "source_hash": source_hash,
+            "source_hash": source_hash, "config_version": slo_version,
         })
         if len(key) > 256 or not key.strip():
             raise HTTPException(400, "Invalid Idempotency-Key")
         persisted, incident_id, replayed = ReplayIntake(store).start(
             run, key=key,
             metric_ids=tuple(item["id"] for item in fixture.get("metric_series", ())),
+            service=infer_edge_service(fixture),
         )
         components = profiles[selected_profile]
         rows = None
@@ -418,9 +488,19 @@ def create_app(
             block = fixture["request_observations"]
             rows = tuple(dict(zip(block["columns"], row, strict=True))
                          for row in block["rows"])
-        progress = PipelineOrchestrator(store, components).run(
+        orchestrator = PipelineOrchestrator(store, components, slo_policy=slo_policy)
+        progress = orchestrator.run(
             persisted, incident_id, source_rows=rows,
         )
+        if orchestrator.last_sli is not None:
+            intake_events = store.read(incident_id)
+            ev_refs = intake_events[0].evidence_refs if intake_events else ()
+            app.state.alert_service.evaluate_sli_alert(
+                orchestrator.last_sli,
+                incident_id=incident_id,
+                run_id=persisted.id,
+                evidence_refs=ev_refs,
+            )
         return {**jsonable_encoder(persisted), "incident_id": incident_id,
                 "provisional": True, "replayed": replayed,
                 "detail": "Intake persisted; signal and investigation engines pending",
@@ -667,6 +747,9 @@ def create_app(
         )
         if outcome.status is ReceiptStatus.REFUSED:
             command_response(outcome)
+        app.state.alert_service.evaluate_verification_alerts(
+            incident_id, events[0].run_id, verification, sync_obs,
+        )
         return jsonable_encoder(verification)
 
     @app.post("/api/v1/incidents/{incident_id}/closure")
@@ -687,6 +770,7 @@ def create_app(
         outcome = app.state.command_service.handle(command, actor, if_match, idempotency_key or "")
         if outcome.status is ReceiptStatus.REFUSED:
             command_response(outcome)
+        app.state.alert_service.clear_incident_alerts_on_closure(incident_id, body.verified_ref)
         closure = IncidentClosure(
             verified_ref=body.verified_ref,
             actor=actor,
@@ -702,33 +786,81 @@ def create_app(
         return {**app.state.auth_ledger.get_kill_state(),
                 "store_mode": app.state.store_mode}
 
+    @app.get("/api/v1/alerts")
+    def list_alerts(
+        status: Literal["active", "cleared", "all"] = "all",
+        incident_id: str | None = None,
+        limit: int = 100,
+    ):
+        bounded_limit = max(1, min(limit, 500))
+        items = app.state.alert_store.list_alerts(
+            status=status, incident_id=incident_id, limit=bounded_limit,
+        )
+        deliveries = app.state.alert_store.list_deliveries(
+            incident_id=incident_id, limit=bounded_limit,
+        )
+        return {
+            "items": jsonable_encoder(items),
+            "deliveries": jsonable_encoder(deliveries),
+            "summary": app.state.alert_store.get_alert_summary(),
+            "store_mode": app.state.store_mode,
+        }
+
+    @app.post("/api/v1/platform/alerts/evaluate")
+    def evaluate_platform_alerts(request: Request):
+        _ = trusted_actor(request)
+        worker_health = app.state.auth_ledger.get_worker_health(
+            app.state.alert_service.policy.worker_stale_seconds,
+        )
+        report = app.state.alert_service.evaluate_platform_health(worker_health)
+        return {**jsonable_encoder(report), "store_mode": app.state.store_mode}
+
     @app.get("/api/v1/platform")
     def platform_health():
         kill_state = app.state.auth_ledger.get_kill_state()
-        worker_health = app.state.auth_ledger.get_worker_health()
-        alerts: list[dict[str, object]] = []
-        if backend == "postgres":
-            if worker_health["outbox_pending"] > 0 and worker_health["workers_active"] == 0:
-                alerts.append({
-                    "code": "WORKER_UNAVAILABLE",
-                    "severity": "warning",
-                    "detail": "Pending outbox work with no active worker heartbeat",
-                })
-            if worker_health["outbox_ambiguous"] > 0:
-                alerts.append({
-                    "code": "AMBIGUOUS_OUTBOX_EFFECTS",
-                    "severity": "critical",
-                    "detail": "One or more outbox executions require operator reconciliation",
-                })
+        worker_health = app.state.auth_ledger.get_worker_health(
+            app.state.alert_service.policy.worker_stale_seconds,
+        )
+        telemetry_health = app.state.telemetry.status()
+        alert_report = app.state.alert_service.evaluate_platform_health(worker_health)
+        alerts: list[dict[str, object]] = list(alert_report["active_alerts"])
+        active_codes = {str(a.get("code")) for a in alerts}
+        if (
+            backend == "postgres"
+            and worker_health["outbox_pending"] > 0
+            and worker_health["workers_active"] == 0
+            and "WORKER_UNAVAILABLE" not in active_codes
+        ):
+            alerts.append({
+                "code": "WORKER_UNAVAILABLE",
+                "severity": "warning",
+                "detail": "Pending outbox work with no active worker heartbeat",
+            })
+        if backend == "postgres" and worker_health["outbox_ambiguous"] > 0:
+            alerts.append({
+                "code": "AMBIGUOUS_OUTBOX_EFFECTS",
+                "severity": "critical",
+                "detail": "One or more outbox executions require operator reconciliation",
+            })
+        if (telemetry_health["trace_delivery"] in ("failed", "dependencies_missing")
+                or telemetry_health["collector_reachable"] is False):
+            alerts.append({
+                "code": "TELEMETRY_UNAVAILABLE", "severity": "warning",
+                "detail": "OpenTelemetry export is not currently verified",
+            })
         status = ("ready" if backend == "postgres" and not alerts else "degraded")
         return {
             "status": status,
             "durable_store": backend == "postgres",
-            "telemetry_mode": "fixture",
+            "telemetry_mode": telemetry_health["mode"],
+            "telemetry": telemetry_health,
             "kill_switch_enabled": kill_state["kill_enabled"],
             "kill_version": kill_state["version"],
             "store_mode": app.state.store_mode,
             "alerts": alerts,
+            "alert_summary": alert_report["alert_summary"],
+            "deadman": alert_report["deadman"],
+            "platform_slo": alert_report["platform_slo"],
             **worker_health,
         }
 
@@ -748,8 +880,15 @@ def create_app(
         actor = trusted_actor(request)
         command = CommandRequest("reserve_action", incident_id, None,
                                  payload=body.model_dump())
-        return command_response(app.state.command_service.handle(
-            command, actor, if_match, idempotency_key or ""))
+        outcome = app.state.command_service.handle(
+            command, actor, if_match, idempotency_key or "",
+        )
+        if outcome.guard_trace is not None:
+            app.state.alert_service.evaluate_self_heal_guard(
+                incident_id, None, body.target, outcome.guard_trace,
+                evidence_refs=tuple(body.evidence_refs),
+            )
+        return command_response(outcome)
 
     return app
 

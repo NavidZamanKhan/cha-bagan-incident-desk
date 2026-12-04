@@ -79,6 +79,10 @@ def test_scenario_g_guard_refusal_and_audit_persistence():
         ledger.kill(lead, True, ledger.get_kill_state()["version"], f"{key}-restore")
         with _connect() as conn, conn.cursor() as cur:
             if incident_id:
+                cur.execute("DELETE FROM platform_audit.notification_deliveries WHERE incident_id = %s",
+                            (incident_id,))
+                cur.execute("DELETE FROM platform_audit.platform_alerts WHERE incident_id = %s",
+                            (incident_id,))
                 cur.execute("DELETE FROM platform_audit.refusal_audit WHERE incident_id = %s",
                             (incident_id,))
                 cur.execute("DELETE FROM platform_audit.action_admissions WHERE incident_id = %s",
