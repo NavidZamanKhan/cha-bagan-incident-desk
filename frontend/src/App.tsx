@@ -1,6 +1,20 @@
-import { useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  ApiError,
+  createDeskApiClient,
+  resolveDefaultApiMode,
+  type DataSourceMode,
+  type ErrorBody,
+  type KillSwitchState,
+  type PlatformHealth,
+} from "./api/index.ts";
 import { Layout, type NavSection } from "./components/Layout.tsx";
-import { DegradedBadge, EmptyState } from "./components/StatusStates.tsx";
+import {
+  DegradedBadge,
+  EmptyState,
+  ErrorBanner,
+  LoadingState,
+} from "./components/StatusStates.tsx";
 
 interface SectionMeta {
   title: string;
@@ -13,16 +27,16 @@ const SECTION_META: Record<NavSection, SectionMeta> = {
   desk: {
     title: "Incident Command Desk",
     subtitle: "Backend-driven incident triage, SLI burn, attribution, guardrails, and approvals.",
-    emptyTitle: "No active incident loaded",
+    emptyTitle: "Command Desk views ready for Step F3",
     emptyDescription:
-      "Frontend shell initialized (Step F1). Typed API client and mock/live incident feeds will be wired in Step F2.",
+      "Typed API client and contract mocks are connected (Step F2). Incident list and active desk panels will be added in Step F3.",
   },
   scenarios: {
     title: "Scenarios & Replay",
     subtitle: "Launch approved fixture scenarios (A–R) and monitor replay run status.",
-    emptyTitle: "Scenario catalog not connected",
+    emptyTitle: "Scenario launcher ready for Step F3",
     emptyDescription:
-      "Scenario selection and POST /api/v1/runs replay controls will be connected in Step F2/F3.",
+      "Scenario catalog and POST /api/v1/runs replay controls will be rendered in Step F3.",
   },
   review: {
     title: "Evaluation & Post-Incident Review",
@@ -34,37 +48,177 @@ const SECTION_META: Record<NavSection, SectionMeta> = {
   platform: {
     title: "Platform Health",
     subtitle: "API readiness, telemetry freshness, worker queue, and dead-man alert state.",
-    emptyTitle: "Platform health probe not connected",
+    emptyTitle: "Detailed Platform Health page pending",
     emptyDescription:
-      "Live /livez, /readyz, and GET /api/v1/platform polling will be wired in Step F2/F8.",
+      "Live/mock probes are active via Step F2; full worker/alert dashboard will be wired in Step F8.",
   },
 };
 
 export default function App() {
   const [activeSection, setActiveSection] = useState<NavSection>("desk");
+  const [dataMode, setDataMode] = useState<DataSourceMode>(() =>
+    resolveDefaultApiMode(import.meta.env.VITE_API_MODE),
+  );
+  const [loading, setLoading] = useState<boolean>(true);
+  const [health, setHealth] = useState<PlatformHealth | null>(null);
+  const [killSwitch, setKillSwitch] = useState<KillSwitchState | null>(null);
+  const [incidentCount, setIncidentCount] = useState<number | null>(null);
+  const [apiError, setApiError] = useState<ErrorBody | null>(null);
+
+  const activeRequestRef = useRef<AbortController | null>(null);
+  const requestSeqRef = useRef<number>(0);
+
+  const client = useMemo(
+    () =>
+      createDeskApiClient(dataMode, {
+        baseUrl: import.meta.env.VITE_API_BASE_URL ?? "",
+      }),
+    [dataMode],
+  );
+
+  const loadBootstrapState = useCallback(async () => {
+    // Cancel any in-flight request and clear stale data before probing the active mode.
+    activeRequestRef.current?.abort();
+    const controller = new AbortController();
+    activeRequestRef.current = controller;
+    const seq = ++requestSeqRef.current;
+
+    setLoading(true);
+    setHealth(null);
+    setKillSwitch(null);
+    setIncidentCount(null);
+    setApiError(null);
+
+    try {
+      const [platformHealth, killState, incidentPage] = await Promise.all([
+        client.getPlatformHealth({ signal: controller.signal }),
+        client.getKillSwitch({ signal: controller.signal }),
+        client.listIncidents({ signal: controller.signal }),
+      ]);
+      if (controller.signal.aborted || seq !== requestSeqRef.current) {
+        return;
+      }
+      setHealth(platformHealth);
+      setKillSwitch(killState);
+      setIncidentCount(incidentPage.items.length);
+    } catch (err: unknown) {
+      if (controller.signal.aborted || seq !== requestSeqRef.current) {
+        return;
+      }
+      if (err instanceof ApiError) {
+        if (err.aborted) return;
+        // Never auto-switch from live to mock on backend failure; surface exact error cleanly.
+        setApiError(err.toErrorBody());
+      } else {
+        setApiError({
+          error: "UNEXPECTED_ERROR",
+          message: "Failed to query API client.",
+          detail: err instanceof Error ? err.message : String(err),
+        });
+      }
+    } finally {
+      if (seq === requestSeqRef.current && !controller.signal.aborted) {
+        setLoading(false);
+      }
+    }
+  }, [client]);
+
+  useEffect(() => {
+    void loadBootstrapState();
+    return () => {
+      activeRequestRef.current?.abort();
+    };
+  }, [loadBootstrapState]);
+
+  const handleModeSwitch = (nextMode: DataSourceMode) => {
+    if (nextMode === dataMode) return;
+    // Explicitly cancel outstanding requests and clear stale state immediately on mode switch.
+    activeRequestRef.current?.abort();
+    requestSeqRef.current += 1;
+    setHealth(null);
+    setKillSwitch(null);
+    setIncidentCount(null);
+    setApiError(null);
+    setLoading(true);
+    setDataMode(nextMode);
+  };
+
   const meta = SECTION_META[activeSection];
+  const isMock = dataMode === "mock";
 
   return (
     <Layout
       activeSection={activeSection}
       onSelectSection={setActiveSection}
-      actorLabel="Session: Not connected"
-      dataModeLabel="Mode: UI Shell (F1)"
-      autonomyLevel="L0"
+      actorLabel={isMock ? "Session: Mock Operator" : "Session: Backend Auth"}
+      dataModeLabel={isMock ? "MOCK MODE" : "LIVE API"}
+      autonomyLevel={killSwitch?.kill_enabled ? "L0" : health ? "L1" : "L0"}
+      killSwitchBanner={
+        killSwitch?.kill_enabled ? (
+          <span>
+            <strong>GLOBAL KILL SWITCH ACTIVE (L0):</strong> Automated proposals and writes are
+            halted (version {killSwitch.version}).
+          </span>
+        ) : undefined
+      }
     >
       <div className="page-header">
         <div>
           <h1 className="page-title">{meta.title}</h1>
           <p className="page-subtitle">{meta.subtitle}</p>
         </div>
+
+        <div className="topbar-meta" role="group" aria-label="Data source mode">
+          <button
+            type="button"
+            className="btn-secondary"
+            aria-pressed={isMock}
+            onClick={() => handleModeSwitch("mock")}
+          >
+            Mock Fixtures
+          </button>
+          <button
+            type="button"
+            className="btn-secondary"
+            aria-pressed={!isMock}
+            onClick={() => handleModeSwitch("live")}
+          >
+            Live API
+          </button>
+        </div>
       </div>
 
-      <DegradedBadge
-        status="UI Shell Only"
-        reason="Awaiting Step F2 typed API client and contract-approved mock/live payloads."
-      />
+      {isMock ? (
+        <DegradedBadge
+          status="MOCK MODE"
+          reason="Serving approved contract fixtures from docs/contracts/mocks/. Live backend is not queried."
+        />
+      ) : null}
 
-      <EmptyState title={meta.emptyTitle} description={meta.emptyDescription} />
+      {!isMock && health && !health.durable_store ? (
+        <DegradedBadge
+          status="Non-Durable Backend Mode"
+          reason={`Connected to live API (${health.store_mode ?? health.telemetry_mode}); PostgreSQL durability inactive.`}
+        />
+      ) : null}
+
+      {loading ? <LoadingState label={`Connecting to ${isMock ? "MOCK MODE" : "LIVE API"}...`} /> : null}
+
+      {!loading && apiError ? (
+        <ErrorBanner
+          error={apiError.error}
+          message={apiError.message}
+          detail={apiError.detail}
+          onRetry={() => void loadBootstrapState()}
+        />
+      ) : null}
+
+      {!loading && !apiError ? (
+        <EmptyState
+          title={meta.emptyTitle}
+          description={`${meta.emptyDescription} (${incidentCount ?? 0} incidents visible in ${isMock ? "MOCK MODE" : "LIVE API"}, status: ${health?.status ?? "unknown"}).`}
+        />
+      ) : null}
     </Layout>
   );
 }
