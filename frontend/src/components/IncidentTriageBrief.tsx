@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { Ban, Check, CircleHelp, Clock3, X, type LucideIcon } from "lucide-react";
 import type {
   DataSourceMode,
   DeskApiClient,
@@ -7,6 +8,7 @@ import type {
   PlatformHealth,
 } from "../api/index.ts";
 import type { StageVisualStatus } from "../state/f78Contracts.ts";
+import { Button } from "./ui/Button.tsx";
 import {
   buildIncidentTriageBrief,
   parsePipelineSnapshot,
@@ -24,12 +26,12 @@ export interface IncidentTriageBriefProps {
   onNavigateSection?: (section: "review" | "platform") => void;
 }
 
-const STAGE_GLYPHS: Record<StageVisualStatus, string> = {
-  success: "✓",
-  waiting: "◷",
-  blocked: "⊘",
-  failed: "✕",
-  unknown: "?",
+const STAGE_ICONS: Record<StageVisualStatus, LucideIcon> = {
+  success: Check,
+  waiting: Clock3,
+  blocked: Ban,
+  failed: X,
+  unknown: CircleHelp,
 };
 
 export function IncidentTriageBrief({
@@ -81,6 +83,7 @@ export function IncidentTriageBrief({
 
   const brief = buildIncidentTriageBrief(incident, killSwitch, platformHealth, pipeline);
   const { recommendedAction } = brief;
+  const ActionStatusIcon = STAGE_ICONS[recommendedAction.status];
 
   const handleActionClick = () => {
     if (recommendedAction.targetSection && onNavigateSection) {
@@ -116,7 +119,6 @@ export function IncidentTriageBrief({
           ) : null}
         </article>
       </div>
-      {/* 2. Highlighted Recommended Next Action Banner */}
       <div
         className={`f9-next-action f9-next-action--${recommendedAction.status}`}
         role="region"
@@ -125,7 +127,7 @@ export function IncidentTriageBrief({
         <div className="f9-next-action-body">
           <div className="f9-next-action-kicker">
             <span className={`f9-stage-status-pill f9-pill--${recommendedAction.status}`}>
-              <span aria-hidden="true">{STAGE_GLYPHS[recommendedAction.status]} </span>
+              <ActionStatusIcon aria-hidden="true" size={12} />
               {recommendedAction.statusLabel}
             </span>
             <span className="f9-next-action-eyebrow">Recommended Next Action</span>
@@ -144,9 +146,9 @@ export function IncidentTriageBrief({
           ) : null}
         </div>
         <div className="f9-next-action-cta">
-          <button type="button" className="btn-primary" onClick={handleActionClick}>
+          <Button variant="primary" onClick={handleActionClick}>
             {recommendedAction.ctaLabel}
-          </button>
+          </Button>
         </div>
       </div>
 
@@ -162,24 +164,25 @@ export function IncidentTriageBrief({
         </div>
 
         <ol className="f9-lifecycle-stepper" aria-label="Incident lifecycle stages">
-          {brief.lifecycleSteps.map((step) => (
-            <li
-              key={step.key}
-              className={`f9-stage-item f9-stage--${step.status}`}
-              title={step.detail}
-              aria-label={`${step.label}: ${step.statusText}. ${step.detail}`}
-            >
-              <div className="f9-stage-top">
-                <span className="f9-stage-glyph" aria-hidden="true">
-                  {STAGE_GLYPHS[step.status]}
+          {brief.lifecycleSteps.map((step) => {
+            const Icon = STAGE_ICONS[step.status];
+            return (
+              <li
+                key={step.key}
+                className={`f9-stage-item f9-stage--${step.status}`}
+                title={step.detail}
+                aria-label={`${step.label}: ${step.statusText}. ${step.detail}`}
+              >
+                <div className="f9-stage-top">
+                  <Icon className="f9-stage-glyph" aria-hidden="true" size={14} />
+                  <span className="f9-stage-label">{step.label}</span>
+                </div>
+                <span className={`f9-stage-status-pill f9-pill--${step.status}`}>
+                  {step.statusText}
                 </span>
-                <span className="f9-stage-label">{step.label}</span>
-              </div>
-              <span className={`f9-stage-status-pill f9-pill--${step.status}`}>
-                {step.statusText}
-              </span>
-            </li>
-          ))}
+              </li>
+            );
+          })}
         </ol>
       </div>
 
