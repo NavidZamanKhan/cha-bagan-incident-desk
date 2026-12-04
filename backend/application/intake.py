@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from typing import Any
 from uuid import uuid4
 
 from backend.adapters.telemetry.runtime import current_correlation_id, current_trace_id
@@ -10,8 +11,10 @@ from backend.contracts import (
     Actor,
     ActorRole,
     AuditStore,
+    BudgetBasis,
     ClockMode,
     CommandReservation,
+    ErrorBudget,
     EventEnvelope,
     EventType,
     HumanDecisionState,
@@ -31,15 +34,62 @@ from backend.contracts import (
 )
 
 
+def infer_edge_service(fixture: dict[str, Any]) -> str | None:
+    """Infer measured user-visible service from fixture observations or context without hardcoding."""
+    block = fixture.get("request_observations")
+    if isinstance(block, dict):
+        cols = block.get("columns") or []
+        rows = block.get("rows") or []
+        if "service" in cols and rows:
+            svc_idx = list(cols).index("service")
+            val = rows[0][svc_idx] if len(rows[0]) > svc_idx else None
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    ctx = fixture.get("context")
+    if isinstance(ctx, dict):
+        for item in ctx.get("services") or ():
+            if isinstance(item, dict) and item.get("edge_path") and item.get("id") != "gateway-edge":
+                return str(item["id"])
+    return None
+
+
+def latest_sli_summary(events: tuple[EventEnvelope, ...]) -> dict[str, Any] | None:
+    """Return latest integrated `SliEvaluation` payload dict verbatim (`None` preserved)."""
+    for event in reversed(events):
+        if event.event_type is EventType.INDICATOR_COMPUTED and not event.payload.get("simulated"):
+            summary = event.payload.get("summary")
+            if isinstance(summary, dict) and isinstance(summary.get("sli"), dict):
+                return dict(summary["sli"])
+    return None
+
+
 def project_incident(events: tuple[EventEnvelope, ...]) -> IncidentView:
     """Rebuild the currently supported provisional view solely from events."""
     first = events[0]
     lifecycle = LifecycleState.DETECTED
     decision = HumanDecisionState.PENDING
     verification: Verification | None = None
+    sli_refs: tuple[str, ...] = ()
+    budget: ErrorBudget | None = None
+    sli_integrated = False
     for event in events[1:]:
         if "lifecycle" in event.payload:
             lifecycle = LifecycleState(event.payload["lifecycle"])
+        if event.event_type is EventType.INDICATOR_COMPUTED and not event.payload.get("simulated"):
+            sli_integrated = True
+            summary = event.payload.get("summary") or {}
+            if summary.get("sli_id"):
+                sli_refs = (str(summary["sli_id"]),)
+            sli_dict = summary.get("sli")
+            if isinstance(sli_dict, dict) and isinstance(sli_dict.get("budget"), dict):
+                b = sli_dict["budget"]
+                budget = ErrorBudget(
+                    horizon_s=int(b["horizon_s"]),
+                    allowance=float(b["allowance"]) if b.get("allowance") is not None else None,
+                    spent=float(b["spent"]) if b.get("spent") is not None else None,
+                    remaining=float(b["remaining"]) if b.get("remaining") is not None else None,
+                    basis=BudgetBasis(str(b["basis"])),
+                )
         if event.event_type is EventType.INCIDENT_REOPENED:
             verification = None
         elif isinstance(event.payload.get("verification"), dict):
@@ -69,6 +119,17 @@ def project_incident(events: tuple[EventEnvelope, ...]) -> IncidentView:
             decision = HumanDecisionState.EDITED
         elif event.event_type is EventType.ATTRIBUTION_CORRECTED:
             decision = HumanDecisionState.TAKEN_OVER
+    gaps = (
+        ("INVESTIGATION_ENGINE_PENDING",)
+        if sli_integrated
+        else ("SIGNAL_ENGINE_PENDING", "INVESTIGATION_ENGINE_PENDING")
+    )
+    degraded = () if sli_integrated else ("contract-doubles",)
+    sev_reason = (
+        "SLI evaluated; causal attribution and impact classification pending"
+        if sli_integrated
+        else "Provisional intake; signal evaluation has not run"
+    )
     return IncidentView(
         incident_id=first.stream_id,
         run_id=first.run_id,
@@ -78,12 +139,14 @@ def project_incident(events: tuple[EventEnvelope, ...]) -> IncidentView:
         processing=ProcessingStatus.DEGRADED,
         decision=decision,
         severity=Severity.UNATTRIBUTED,
-        severity_reason="Provisional intake; signal evaluation has not run",
+        severity_reason=sev_reason,
         scope=Scope(environment="fixture-replay", service=first.payload.get("service")),
         impact=None,
+        sli_refs=sli_refs,
         verification=verification,
-        gaps=("SIGNAL_ENGINE_PENDING", "INVESTIGATION_ENGINE_PENDING"),
-        degraded_sources=("contract-doubles",),
+        budget=budget,
+        gaps=gaps,
+        degraded_sources=degraded,
         allowed_actions=(),
     )
 
@@ -92,7 +155,14 @@ class ReplayIntake:
     def __init__(self, store: AuditStore) -> None:
         self.store = store
 
-    def start(self, run: Run, *, key: str, metric_ids: tuple[str, ...]) -> tuple[Run, str, bool]:
+    def start(
+        self,
+        run: Run,
+        *,
+        key: str,
+        metric_ids: tuple[str, ...],
+        service: str | None = None,
+    ) -> tuple[Run, str, bool]:
         digest = canonical_payload_digest({
             "dataset_ref": run.dataset_ref,
             "reading": run.reading.value,
@@ -122,7 +192,7 @@ class ReplayIntake:
                 "original_window": vars(run.original_window), "mapped_window": vars(run.mapped_window),
                 "adapter_profile": run.adapter_profile, "config_version": run.config_version,
                 "status": run.status.value, "seed": run.seed,
-            }, "provenance": "fixture", "provisional": True,
+            }, "service": service, "provenance": "fixture", "provisional": True,
                 "trace_id": current_trace_id()},
         )
         reservation = CommandReservation(

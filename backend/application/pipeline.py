@@ -81,10 +81,95 @@ def pipeline_progress(events: tuple[EventEnvelope, ...]) -> dict:
             "remediation_enabled": False}
 
 
+def _serialize_sli(sli: SliEvaluation) -> dict[str, Any]:
+    return {
+        "id": sli.id,
+        "scope": {
+            "environment": sli.scope.environment,
+            "service": sli.scope.service,
+            "route": sli.scope.route,
+            "merchant": sli.scope.merchant,
+            "pod": sli.scope.pod,
+            "reporter": sli.scope.reporter,
+            "cluster": sli.scope.cluster,
+            "subset": sli.scope.subset,
+        },
+        "objective": sli.objective,
+        "method": sli.method.value,
+        "window": {
+            "start": sli.window.start,
+            "end": sli.window.end,
+            "step_s": sli.window.step_s,
+        },
+        "good": sli.good,
+        "bad": sli.bad,
+        "total": sli.total,
+        "unit": sli.unit,
+        "coverage": sli.coverage,
+        "quality": sli.quality.value,
+        "config_version": sli.config_version,
+        "exclusions": [
+            {
+                "rule": ex.rule,
+                "removed_total": ex.removed_total,
+                "removed_bad": ex.removed_bad,
+            }
+            for ex in sli.exclusions
+        ],
+        "counterfactuals": [
+            {
+                "label": cf.label,
+                "good": cf.good,
+                "bad": cf.bad,
+                "total": cf.total,
+                "rate": cf.rate,
+            }
+            for cf in sli.counterfactuals
+        ],
+        "tiers": [
+            {
+                "tier_name": t.tier_name,
+                "short_window_s": t.short_window_s,
+                "long_window_s": t.long_window_s,
+                "good_short": t.good_short,
+                "bad_short": t.bad_short,
+                "total_short": t.total_short,
+                "burn_short": t.burn_short,
+                "good_long": t.good_long,
+                "bad_long": t.bad_long,
+                "total_long": t.total_long,
+                "burn_long": t.burn_long,
+                "threshold": t.threshold,
+                "page_decision": t.page_decision,
+                "action": t.action,
+            }
+            for t in sli.tiers
+        ],
+        "budget": (
+            {
+                "horizon_s": sli.budget.horizon_s,
+                "allowance": sli.budget.allowance,
+                "spent": sli.budget.spent,
+                "remaining": sli.budget.remaining,
+                "basis": sli.budget.basis.value,
+            }
+            if sli.budget is not None
+            else None
+        ),
+    }
+
+
 class PipelineOrchestrator:
-    def __init__(self, store: AuditStore, components: PipelineComponents) -> None:
+    def __init__(
+        self,
+        store: AuditStore,
+        components: PipelineComponents,
+        *,
+        slo_policy: dict[str, Any] | None = None,
+    ) -> None:
         self.store = store
         self.components = components
+        self.slo_policy = dict(slo_policy or {})
         self.wall_clock = SystemClock()
         self._event_time: str | None = None
         self.last_sli: SliEvaluation | None = None
@@ -190,10 +275,10 @@ class PipelineOrchestrator:
             return pipeline_progress(self.store.read(incident_id))
         try:
             sli: SliEvaluation = self.components.evaluate_sli(
-                observations, run.original_window, {}, context,
+                observations, run.original_window, self.slo_policy, context,
             )
-            if not isinstance(sli, SliEvaluation) or sli.total is None or sli.bad is None:
-                raise ValueError("Observe returned no typed SLI population")
+            if not isinstance(sli, SliEvaluation):
+                raise TypeError("Observe returned non-SliEvaluation object")
         except Exception as exc:  # noqa: BLE001 - injected stage may raise any exception
             self._record(incident_id, run, "observe", EventType.STAGE_STOPPED, "failed",
                          reason=f"STAGE_ERROR:{type(exc).__name__}", gaps=("STAGE_ERROR",))
@@ -201,6 +286,10 @@ class PipelineOrchestrator:
         if sli.quality is DataQuality.UNAVAILABLE:
             self._record(incident_id, run, "observe", EventType.STAGE_STOPPED,
                          "stopped", reason="SLI_UNAVAILABLE", gaps=("SLI_UNAVAILABLE",))
+            return pipeline_progress(self.store.read(incident_id))
+        if sli.total is None or sli.bad is None:
+            self._record(incident_id, run, "observe", EventType.STAGE_STOPPED, "failed",
+                         reason="STAGE_ERROR:ValueError", gaps=("STAGE_ERROR",))
             return pipeline_progress(self.store.read(incident_id))
         simulated_output = (
             self.components.mode == "simulated" or sli.quality is not DataQuality.MEASURED
@@ -212,7 +301,8 @@ class PipelineOrchestrator:
                      source="simulated" if simulated_output else "integrated",
                      summary={"sli_id": sli.id, "good": sli.good, "bad": sli.bad,
                               "total": sli.total, "coverage": sli.coverage,
-                              "quality": sli.quality.value})
+                              "quality": sli.quality.value,
+                              "sli": _serialize_sli(sli)})
         if sli.bad == 0:
             self._record(incident_id, run, "correlate", EventType.STAGE_STOPPED,
                          "stopped", reason="NO_OBSERVED_ANOMALY")
