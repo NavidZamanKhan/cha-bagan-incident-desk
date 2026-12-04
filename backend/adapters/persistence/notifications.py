@@ -192,6 +192,12 @@ class PostgresAlertNotificationStore:
         max_attempts: int = 3,
     ) -> AlertTransitionResult:
         with _connect() as conn, conn.cursor() as cur:
+            # A missing row cannot be locked by SELECT FOR UPDATE. Serialize
+            # contenders for the same active alert before the read/insert pair.
+            cur.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+                (f"platform-alert:{len(rule_code)}:{rule_code}:{entity_key}",),
+            )
             cur.execute(
                 f"SELECT {self._ALERT_COLS} FROM platform_audit.platform_alerts "
                 "WHERE rule_code = %s AND entity_key = %s AND status = 'firing' FOR UPDATE",

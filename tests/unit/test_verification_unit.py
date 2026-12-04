@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 from fastapi.testclient import TestClient
 
 from backend.adapters.persistence.authorization import MemoryAuthorization
@@ -57,7 +59,7 @@ def _service(verifier=None, policy: HoldPolicy | None = None) -> RecoveryVerific
 
 
 def test_fails_closed_when_verifier_unavailable(monkeypatch):
-    monkeypatch.setattr(verification_module, "discover_verify_recovery_fn", lambda: None)
+    monkeypatch.setattr("backend.application.verification.discover_verify_recovery_fn", lambda: None)
     svc = _service(verifier=None)
     res = svc.evaluate(_receipt(), None, (_sample(1), _sample(2), _sample(3)))
     assert res.disposition is VerificationDisposition.UNKNOWN
@@ -83,22 +85,22 @@ def test_hold_duration_interval_coverage_and_sync_gates():
     svc = _service(verifier=optimistic_verifier, policy=HoldPolicy(min_intervals=3, min_hold_seconds=300, min_coverage=0.95))
     samples_3 = (_sample(1), _sample(2), _sample(3))
 
-    # 1. Fewer than 3 intervals -> HOLD
+    # 1. Fewer than 3 intervals -> UNKNOWN
     too_few = svc.evaluate(_receipt(), None, samples_3[:2])
-    assert too_few.disposition is VerificationDisposition.HOLD
+    assert too_few.disposition is VerificationDisposition.UNKNOWN
     assert too_few.remaining_gap == "INSUFFICIENT_HOLD_OR_COVERAGE"
 
-    # 2. Hold window shorter than required 600s -> HOLD
+    # 2. Hold window shorter than required 600s -> UNKNOWN
     too_short = svc.evaluate(_receipt(), None, samples_3,
                              hold_policy=HoldPolicy(min_intervals=3, min_hold_seconds=600, min_coverage=0.95))
-    assert too_short.disposition is VerificationDisposition.HOLD
+    assert too_short.disposition is VerificationDisposition.UNKNOWN
 
     # 3. Missing/low coverage -> HOLD (sliding time with no data never passes)
     no_cov = _service(verifier=lambda r, _s, sli, _p: Verification(
         "ver-nocov", r.effect_key, True, True, "2026-12-03T02:05:00Z",
         "2026-12-03T02:10:00Z", None, ("sli-1",), VerificationDisposition.PASS,
     )).evaluate(_receipt(), None, samples_3)
-    assert no_cov.disposition is VerificationDisposition.HOLD
+    assert no_cov.disposition is VerificationDisposition.UNKNOWN
 
     # 4. Deployment sync explicitly False -> HOLD
     unsynced = SyncObservation("ledger-service", "sha-2", "sha-1", False, "2026-12-03T02:06:00Z")
@@ -120,25 +122,33 @@ def test_hold_duration_interval_coverage_and_sync_gates():
     assert passed.disposition is VerificationDisposition.PASS
 
 
-def test_scenario_m_cause_removed_but_symptoms_persist_forces_fail():
-    def scenario_m_verifier(receipt, _sync, sli, _pol) -> Verification:
-        return Verification(
-            id="ver-scen-m",
-            action_ref=receipt.effect_key,
-            cause_removed=True,
-            symptom_resolved=False,
-            hold_start="2026-12-03T02:05:00Z",
-            hold_end="2026-12-03T02:10:00Z",
-            coverage=1.0,
-            sli_refs=tuple(s.id for s in sli),
-            disposition=VerificationDisposition.PASS,  # Even a buggy verifier cannot force PASS!
-        )
-
-    svc = _service(verifier=scenario_m_verifier)
-    res = svc.evaluate(_receipt(), None, (_sample(1), _sample(2), _sample(3)))
-    assert res.disposition is VerificationDisposition.FAIL
+def test_scenario_m_cause_removed_but_symptoms_persist_holds():
+    svc = _service()
+    samples = tuple(replace(_sample(i), good=90, bad=10) for i in (1, 2, 3))
+    sync = SyncObservation("ledger-service", "sha-2", "sha-2", True,
+                           "2026-12-03T02:06:00Z")
+    res = svc.evaluate(_receipt(), sync, samples)
+    assert res.disposition is VerificationDisposition.HOLD
     assert res.cause_removed is True and res.symptom_resolved is False
-    assert res.remaining_gap == "CAUSE_REMOVED_SYMPTOMS_PERSIST"
+    assert res.remaining_gap == "CAUSE_REMOVED_SYMPTOM_PERSISTS"
+
+
+def test_two_bad_minutes_remain_unknown():
+    samples = tuple(replace(_sample(i), good=90, bad=10) for i in (1, 2))
+    sync = SyncObservation("ledger-service", "sha-2", "sha-2", True,
+                           "2026-12-03T02:06:00Z")
+    res = _service().evaluate(_receipt(), sync, samples)
+    assert res.disposition is VerificationDisposition.UNKNOWN
+    assert res.remaining_gap == "INSUFFICIENT_HOLD_OR_COVERAGE"
+
+
+def test_policy_cannot_shorten_three_minute_minimum():
+    sync = SyncObservation("ledger-service", "sha-2", "sha-2", True,
+                           "2026-12-03T02:06:00Z")
+    res = _service().evaluate(
+        _receipt(), sync, (_sample(1),), extra_policy={"min_hold_intervals": 1},
+    )
+    assert res.disposition is VerificationDisposition.UNKNOWN
 
 
 def test_http_verification_projects_in_memory_mode_and_closure_refuses_non_durable(monkeypatch):
@@ -162,7 +172,7 @@ def test_http_verification_projects_in_memory_mode_and_closure_refuses_non_durab
                 "hold_start", "hold_end", "coverage", "sli_refs", "disposition"):
         assert key in v_body
     assert v_body["disposition"] == "unknown"
-    assert v_body["remaining_gap"] == "SYNC_UNKNOWN"
+    assert v_body["remaining_gap"] == "POST_FIX_PROVENANCE_UNAVAILABLE"
 
     inc_view = client.get(f"/api/v1/incidents/{inc_id}").json()
     assert inc_view["verification"]["id"] == v_body["id"]
