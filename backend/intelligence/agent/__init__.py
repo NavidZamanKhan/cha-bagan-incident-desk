@@ -1,1 +1,107 @@
-"""backend.intelligence.agent package (Bounded Agentic AI loop & guardrails)."""
+"""backend.intelligence.agent package (pure stdlib + backend.contracts only)."""
+
+from backend.intelligence.agent.config import (
+    AgentConfig,
+    AgentConfigError,
+    ApprovalPolicy,
+    AutonomyPolicy,
+    LlmSettings,
+    ReasoningSettings,
+    ToolAllowlist,
+    VALID_REASONING_ADAPTERS,
+    default_fail_closed_config,
+    load_agent_config,
+)
+from backend.intelligence.agent.guardrails import (
+    ALLOWED_PROPOSED_OPERATIONS,
+    ALLOWED_RECOVERY_LADDERS,
+    AgentGuardrails,
+    GuardedReplyResult,
+    InjectionFinding,
+    InputGuardResult,
+    MAX_RAW_REPLY_BYTES,
+    UNTRUSTED_DATA_CLOSE,
+    UNTRUSTED_DATA_OPEN,
+    detect_prompt_injection,
+    merge_guard_traces,
+    sanitize_previous_results,
+    sanitize_untrusted_text,
+    strict_parse_json_object,
+)
+from backend.intelligence.agent.loop import (
+    AgentLoop,
+    ParsedModelReply,
+    parse_model_reply,
+)
+from backend.intelligence.agent.models import (
+    AgentRunState,
+    AgentStopReason,
+    BudgetUsage,
+    ToolCategory,
+)
+from backend.intelligence.agent.ports import (
+    AgentDependencies,
+    AgentDependencyError,
+    ToolRuntimeContext,
+)
+from backend.intelligence.agent.tools import (
+    DEFAULT_TOOL_SPECS,
+    RESERVED_ARGUMENT_KEYS,
+    ToolExecutionResult,
+    ToolRegistry,
+    ToolSpec,
+)
+from backend.intelligence.agent.trajectory import (
+    REDACTED,
+    build_trajectory_step,
+    redact_arguments,
+    redact_text,
+    summarize_reasoning,
+)
+
+__all__ = [
+    "ALLOWED_PROPOSED_OPERATIONS",
+    "ALLOWED_RECOVERY_LADDERS",
+    "AgentConfig",
+    "AgentConfigError",
+    "AgentDependencies",
+    "AgentDependencyError",
+    "AgentGuardrails",
+    "AgentLoop",
+    "AgentRunState",
+    "AgentStopReason",
+    "ApprovalPolicy",
+    "AutonomyPolicy",
+    "BudgetUsage",
+    "DEFAULT_TOOL_SPECS",
+    "GuardedReplyResult",
+    "InjectionFinding",
+    "InputGuardResult",
+    "LlmSettings",
+    "MAX_RAW_REPLY_BYTES",
+    "ParsedModelReply",
+    "REDACTED",
+    "RESERVED_ARGUMENT_KEYS",
+    "ReasoningSettings",
+    "ToolAllowlist",
+    "ToolCategory",
+    "ToolExecutionResult",
+    "ToolRegistry",
+    "ToolSpec",
+    "ToolRuntimeContext",
+    "UNTRUSTED_DATA_CLOSE",
+    "UNTRUSTED_DATA_OPEN",
+    "VALID_REASONING_ADAPTERS",
+    "build_trajectory_step",
+    "default_fail_closed_config",
+    "detect_prompt_injection",
+    "load_agent_config",
+    "merge_guard_traces",
+    "parse_model_reply",
+    "redact_arguments",
+    "redact_text",
+    "sanitize_previous_results",
+    "sanitize_untrusted_text",
+    "strict_parse_json_object",
+    "summarize_reasoning",
+]

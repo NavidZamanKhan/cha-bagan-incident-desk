@@ -21,6 +21,7 @@ from uuid import uuid4
 
 from backend.adapters.persistence._postgres import PostgresAuditStore, _install_schema
 from backend.adapters.persistence.authorization import OutboxAdmission, PostgresAuthorization
+from backend.adapters.persistence.saga import PostgresSagaStore
 from backend.adapters.remediation.simulated import (
     AUTHORITATIVE_NOT_FOUND,
     AmbiguousEffectError,
@@ -77,6 +78,7 @@ class OutboxWorker:
         base_backoff_seconds: float = 1.0,
         max_backoff_seconds: float = 30.0,
         l3_allowlisted: bool = False,
+        saga_store: PostgresSagaStore | None = None,
     ) -> None:
         if not getattr(provider, "simulated", False):
             raise ValueError("Real remediation providers remain disabled in Step 9")
@@ -89,6 +91,7 @@ class OutboxWorker:
         self.base_backoff_seconds = base_backoff_seconds
         self.max_backoff_seconds = max_backoff_seconds
         self.l3_allowlisted = l3_allowlisted
+        self.saga_store = saga_store
 
     def _backoff_iso(self, attempts: int) -> str:
         delay = min(self.max_backoff_seconds,
@@ -175,6 +178,33 @@ class OutboxWorker:
             )
 
         if receipt.status is ReceiptStatus.APPLIED:
+            if self.saga_store is not None:
+                saga_id = f"saga-{outbox_id}"
+                self.saga_store.create_or_load_saga(
+                    saga_id, admission.incident_id, admission.run_id,
+                    admission.action_digest, "simulated",
+                    kill_version=admission.kill_version, fence=fence,
+                )
+                ok_s, _ = self.saga_store.prepare_step(
+                    saga_id, 0, "execute", admission.effect_key,
+                    fence=fence, outbox_id=outbox_id, worker_id=self.worker_id, admit=True,
+                )
+                if not ok_s:
+                    return WorkerStepResult(True, outbox_id, fence, "stale_lease",
+                                            "Lease expired before Saga receipt commit")
+                self.saga_store.record_step_outcome(
+                    saga_id, 0, status="completed", provider_ref=receipt.provider_ref,
+                    receipt_json={"command_id": receipt.command_id, "status": receipt.status.value,
+                                  "effect_key": receipt.effect_key, "target": receipt.target,
+                                  "provider_ref": receipt.provider_ref, "applied_at": receipt.applied_at},
+                    fence=fence, outbox_id=outbox_id, worker_id=self.worker_id,
+                )
+                self.saga_store.update_saga(
+                    saga_id, status="verifying", current_step="verify",
+                    cause_removed=None, deployment_synced=None, symptom_resolved=None,
+                    failure_reason="VERIFIER_UNAVAILABLE",
+                    fence=fence, outbox_id=outbox_id, worker_id=self.worker_id,
+                )
             ok = self.ledger.complete_outbox_execution(
                 outbox_id, fence, self.worker_id,
                 incident_id=admission.incident_id, run_id=admission.run_id, actor=actor,
