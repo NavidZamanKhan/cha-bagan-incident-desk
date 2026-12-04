@@ -15,6 +15,8 @@ import {
   ErrorBanner,
   LoadingState,
 } from "./components/StatusStates.tsx";
+import { IncidentDeskPage } from "./pages/IncidentDeskPage.tsx";
+import { ScenariosPage } from "./pages/ScenariosPage.tsx";
 
 interface SectionMeta {
   title: string;
@@ -27,16 +29,14 @@ const SECTION_META: Record<NavSection, SectionMeta> = {
   desk: {
     title: "Incident Command Desk",
     subtitle: "Backend-driven incident triage, SLI burn, attribution, guardrails, and approvals.",
-    emptyTitle: "Command Desk views ready for Step F3",
-    emptyDescription:
-      "Typed API client and contract mocks are connected (Step F2). Incident list and active desk panels will be added in Step F3.",
+    emptyTitle: "Incident Command Desk",
+    emptyDescription: "Live and mock incident queue and active overview.",
   },
   scenarios: {
     title: "Scenarios & Replay",
     subtitle: "Launch approved fixture scenarios (A–R) and monitor replay run status.",
-    emptyTitle: "Scenario launcher ready for Step F3",
-    emptyDescription:
-      "Scenario catalog and POST /api/v1/runs replay controls will be rendered in Step F3.",
+    emptyTitle: "Scenarios & Replay",
+    emptyDescription: "Scenario catalog and POST /api/v1/runs replay controls.",
   },
   review: {
     title: "Evaluation & Post-Incident Review",
@@ -59,10 +59,10 @@ export default function App() {
   const [dataMode, setDataMode] = useState<DataSourceMode>(() =>
     resolveDefaultApiMode(import.meta.env.VITE_API_MODE),
   );
+  const [selectedIncidentId, setSelectedIncidentId] = useState<string | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
   const [health, setHealth] = useState<PlatformHealth | null>(null);
   const [killSwitch, setKillSwitch] = useState<KillSwitchState | null>(null);
-  const [incidentCount, setIncidentCount] = useState<number | null>(null);
   const [apiError, setApiError] = useState<ErrorBody | null>(null);
 
   const activeRequestRef = useRef<AbortController | null>(null);
@@ -77,7 +77,7 @@ export default function App() {
   );
 
   const loadBootstrapState = useCallback(async () => {
-    // Cancel any in-flight request and clear stale data before probing the active mode.
+    // Cancel any in-flight request and clear stale platform data before probing the active mode.
     activeRequestRef.current?.abort();
     const controller = new AbortController();
     activeRequestRef.current = controller;
@@ -86,21 +86,18 @@ export default function App() {
     setLoading(true);
     setHealth(null);
     setKillSwitch(null);
-    setIncidentCount(null);
     setApiError(null);
 
     try {
-      const [platformHealth, killState, incidentPage] = await Promise.all([
+      const [platformHealth, killState] = await Promise.all([
         client.getPlatformHealth({ signal: controller.signal }),
         client.getKillSwitch({ signal: controller.signal }),
-        client.listIncidents({ signal: controller.signal }),
       ]);
       if (controller.signal.aborted || seq !== requestSeqRef.current) {
         return;
       }
       setHealth(platformHealth);
       setKillSwitch(killState);
-      setIncidentCount(incidentPage.items.length);
     } catch (err: unknown) {
       if (controller.signal.aborted || seq !== requestSeqRef.current) {
         return;
@@ -135,16 +132,26 @@ export default function App() {
     // Explicitly cancel outstanding requests and clear stale state immediately on mode switch.
     activeRequestRef.current?.abort();
     requestSeqRef.current += 1;
+    setSelectedIncidentId(null);
     setHealth(null);
     setKillSwitch(null);
-    setIncidentCount(null);
     setApiError(null);
     setLoading(true);
     setDataMode(nextMode);
   };
 
+  const handleOpenIncident = useCallback((incidentId: string) => {
+    setSelectedIncidentId(incidentId);
+    setActiveSection("desk");
+  }, []);
+
+  const handleNavigateScenarios = useCallback(() => {
+    setActiveSection("scenarios");
+  }, []);
+
   const meta = SECTION_META[activeSection];
   const isMock = dataMode === "mock";
+  const isPlaceholderSection = activeSection === "review" || activeSection === "platform";
 
   return (
     <Layout
@@ -202,9 +209,7 @@ export default function App() {
         />
       ) : null}
 
-      {loading ? <LoadingState label={`Connecting to ${isMock ? "MOCK MODE" : "LIVE API"}...`} /> : null}
-
-      {!loading && apiError ? (
+      {!loading && apiError && isPlaceholderSection ? (
         <ErrorBanner
           error={apiError.error}
           message={apiError.message}
@@ -213,10 +218,32 @@ export default function App() {
         />
       ) : null}
 
-      {!loading && !apiError ? (
+      {activeSection === "desk" ? (
+        <IncidentDeskPage
+          client={client}
+          mode={dataMode}
+          selectedIncidentId={selectedIncidentId}
+          onSelectIncident={setSelectedIncidentId}
+          onNavigateScenarios={handleNavigateScenarios}
+        />
+      ) : null}
+
+      {activeSection === "scenarios" ? (
+        <ScenariosPage
+          client={client}
+          mode={dataMode}
+          onOpenIncident={handleOpenIncident}
+        />
+      ) : null}
+
+      {isPlaceholderSection && loading ? (
+        <LoadingState label={`Connecting to ${isMock ? "MOCK MODE" : "LIVE API"}...`} />
+      ) : null}
+
+      {isPlaceholderSection && !loading && !apiError ? (
         <EmptyState
           title={meta.emptyTitle}
-          description={`${meta.emptyDescription} (${incidentCount ?? 0} incidents visible in ${isMock ? "MOCK MODE" : "LIVE API"}, status: ${health?.status ?? "unknown"}).`}
+          description={`${meta.emptyDescription} (Mode: ${isMock ? "MOCK MODE" : "LIVE API"}, platform status: ${health?.status ?? "unknown"}).`}
         />
       ) : null}
     </Layout>

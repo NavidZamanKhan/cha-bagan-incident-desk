@@ -7,7 +7,7 @@
     "dev": "vite",
     "build": "tsc -b && vite build",
     "preview": "vite preview",
-    "test": "node --test tests/api.test.ts"
+    "test": "node --test tests/api.test.ts tests/f3_dashboard.test.ts"
   },
   "dependencies": {
     "react": "^19.0.0",
