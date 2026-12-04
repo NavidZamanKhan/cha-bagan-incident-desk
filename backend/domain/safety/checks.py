@@ -31,14 +31,20 @@ def emergency(action, snap, policy):
 
 def self_heal(action, snap, policy):
     gid = "self_heal"
-    if not mutates(action) or action.operation is ActionOperation.OPEN_REVERT_PR:
-        return passed(gid, "No out-of-band change; nothing for a controller to fight.", snap)
+    if not mutates(action):
+        return passed(gid, "Action changes nothing.", snap)
+
     ctl = parse_controller_state(snap.controller_state)
     if not ctl.known:
-        return result(gid, HOLD, "CONTROLLER_CONFLICT", "Controller state unknown; holding.", snap, "mesh_owner")
+        if approved(snap):
+            return passed(gid, "Controller state unknown; a named human approved.", snap)
+        return result(gid, HOLD, "CONTROLLER_CONFLICT", "Controller state unknown; cannot prove the change will sync and not be reverted.", snap, "mesh_owner")
+
+    if action.operation is ActionOperation.OPEN_REVERT_PR:
+        return passed(gid, "Change goes through Git; the controller will sync it, not fight it.", snap)
     if ctl.self_heal and action.operation in OUT_OF_BAND:
-        return result(gid, REFUSE, "CONTROLLER_CONFLICT", f"Controller '{ctl.name}' has self-heal on {action.target}; a direct change would be "
-        "reverted and flap. Use a Git revert PR or escalate.", snap, "mesh_owner")
+        return result(gid, REFUSE, "CONTROLLER_CONFLICT",
+        f"Controller '{ctl.name}' has self-heal on {action.target}; a direct change would be " "reverted and flap. Use a Git revert PR or escalate.", snap, "mesh_owner")
     return passed(gid, "No self-heal controller will revert this.", snap)
 
 def sync_window(action, snap, policy):
