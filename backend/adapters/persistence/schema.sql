@@ -98,3 +98,34 @@ CREATE TABLE IF NOT EXISTS platform_audit.outbox (
     worker_id text,
     UNIQUE (destination, delivery_key)
 );
+
+-- Step 8 safety state. The singleton row serializes kill changes and admissions.
+CREATE TABLE IF NOT EXISTS platform_audit.safety_control (
+    id boolean PRIMARY KEY DEFAULT true CHECK (id),
+    kill_enabled boolean NOT NULL DEFAULT true,
+    version bigint NOT NULL DEFAULT 0
+);
+INSERT INTO platform_audit.safety_control (id) VALUES (true) ON CONFLICT DO NOTHING;
+
+CREATE TABLE IF NOT EXISTS platform_audit.safety_decisions (
+    incident_id text NOT NULL,
+    action_digest text NOT NULL,
+    plan_version bigint NOT NULL,
+    approved_incident_version bigint NOT NULL,
+    decision text NOT NULL,
+    actor_subject text NOT NULL,
+    expires_at timestamptz,
+    PRIMARY KEY (incident_id, action_digest)
+);
+
+CREATE TABLE IF NOT EXISTS platform_audit.action_admissions (
+    incident_id text NOT NULL,
+    idempotency_key text NOT NULL,
+    payload_digest text NOT NULL,
+    admitted_at timestamptz NOT NULL DEFAULT now(),
+    status text NOT NULL CHECK (status IN ('reserved', 'refused')),
+    reason text,
+    PRIMARY KEY (incident_id, idempotency_key)
+);
+CREATE INDEX IF NOT EXISTS action_admissions_hour_idx
+    ON platform_audit.action_admissions (admitted_at) WHERE status = 'reserved';

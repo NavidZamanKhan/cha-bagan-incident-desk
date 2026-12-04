@@ -5,10 +5,11 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
 from uuid import uuid4
 
 import psycopg
@@ -16,16 +17,21 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.responses import JSONResponse
 
 from backend.adapters.persistence._postgres import PostgresAuditStore
+from backend.adapters.persistence.authorization import MemoryAuthorization, PostgresAuthorization
 from backend.adapters.persistence.memory import MemoryAuditStore
+from backend.application.commands import PlatformIncidentCommand
 from backend.application.intake import ReplayIntake, project_incident, run_from_event
 from backend.application.pipeline import PipelineComponents, PipelineOrchestrator, pipeline_progress
 from backend.contracts import (
+    Actor,
+    AutonomyLevel,
     ClockMode,
+    CommandRequest,
     DataQuality,
     ErrorCode,
     EvidenceKind,
@@ -35,7 +41,10 @@ from backend.contracts import (
     InMemoryLogQuery,
     InMemoryMetricsQuery,
     InMemoryTraceQuery,
+    LifecycleState,
+    Outcome,
     Queries,
+    ReceiptStatus,
     Run,
     RunReading,
     RunStatus,
@@ -52,6 +61,57 @@ class ReplayRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     dataset_ref: str
     reading: RunReading = RunReading.CORRECTED
+
+
+class DecisionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    decision: Literal["approve", "reject", "edit", "correct"]
+    action_digest: str = Field(min_length=1)
+    plan_version: int = Field(gt=0)
+    rationale: str = ""
+    expires_at: str | None = None
+
+    @field_validator("expires_at")
+    @classmethod
+    def valid_expiry(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        try:
+            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError as exc:
+            raise ValueError("expires_at must be a timezone-aware timestamp") from exc
+        if parsed.tzinfo is None:
+            raise ValueError("expires_at must include a timezone")
+        return parsed.astimezone(UTC).isoformat()
+
+
+class KillRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    enabled: bool
+    rationale: str = ""
+
+
+class ControlRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    level: AutonomyLevel
+
+
+class TransitionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    lifecycle: LifecycleState
+
+
+class ActionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    plan_id: str
+    plan_version: int
+    action_id: str
+    target: str
+    operation: str
+    args: dict
+    target_revision: str
+    policy_version: str
+    evidence_refs: list[str]
 
 
 def _catalog() -> dict:
@@ -77,7 +137,11 @@ def _store(request: Request) -> PostgresAuditStore | MemoryAuditStore:
 Store = Annotated[PostgresAuditStore | MemoryAuditStore, Depends(_store)]
 
 
-def create_app(pipeline_profiles: Mapping[str, PipelineComponents] | None = None) -> FastAPI:
+def create_app(
+    pipeline_profiles: Mapping[str, PipelineComponents] | None = None,
+    actor_provider: Callable[[Request], Actor | None] | None = None,
+    trusted_subjects: frozenset[str] = frozenset(),
+) -> FastAPI:
     configured_pg = "CHA_BAGAN_PG_PASSWORD_FILE" in os.environ
     backend = os.getenv("CHA_BAGAN_STORE_BACKEND") or ("postgres" if configured_pg else "memory")
     if backend not in ("postgres", "memory"):
@@ -96,6 +160,11 @@ def create_app(pipeline_profiles: Mapping[str, PipelineComponents] | None = None
     app = FastAPI(title="Cha-Bagan Incident Desk", version="0.1.0", lifespan=lifespan)
     app.state.audit_store = audit_store
     app.state.store_mode = "postgres" if backend == "postgres" else "non-durable-memory"
+    app.state.command_service = PlatformIncidentCommand(
+        audit_store,
+        PostgresAuthorization() if backend == "postgres" else MemoryAuthorization(),
+        trusted_subjects,
+    )
 
     def error_response(status: int, code: ErrorCode | str, message: str, detail: str):
         return JSONResponse(status_code=status, content={
@@ -158,8 +227,8 @@ def create_app(pipeline_profiles: Mapping[str, PipelineComponents] | None = None
         CORSMiddleware,
         allow_origins=("http://localhost:5173", "http://127.0.0.1:5173"),
         allow_credentials=False,
-        allow_methods=("GET", "POST"),
-        allow_headers=("Content-Type", "Idempotency-Key"),
+        allow_methods=("GET", "POST", "PATCH", "PUT"),
+        allow_headers=("Content-Type", "Idempotency-Key", "If-Match"),
     )
 
     @app.get("/livez")
@@ -287,6 +356,74 @@ def create_app(pipeline_profiles: Mapping[str, PipelineComponents] | None = None
             window=TimeWindow(metric["window_start"], metric["window_end"]),
         )
         return {**jsonable_encoder(evidence_ref), "raw": metric, "provenance": "fixture"}
+
+    def trusted_actor(request: Request) -> Actor:
+        actor = actor_provider(request) if actor_provider else None
+        if not isinstance(actor, Actor) or actor.subject not in trusted_subjects:
+            raise HTTPException(403, {"error": ErrorCode.FORBIDDEN.value,
+                                      "message": "Trusted actor required",
+                                      "detail": "No verified server-side actor was supplied"})
+        return actor
+
+    def command_response(outcome: Outcome):
+        if outcome.status is not ReceiptStatus.REFUSED:
+            return jsonable_encoder(outcome)
+        status = (403 if outcome.error == "FORBIDDEN" else
+                  404 if outcome.error == "UNKNOWN_ENTITY" else
+                  400 if outcome.error == "INVALID_FIELD" else 409)
+        raise HTTPException(status, {
+            "error": outcome.error or ErrorCode.FORBIDDEN.value,
+            "message": "Command refused",
+            "detail": outcome.detail or "Safety or version precondition failed",
+        })
+
+    @app.post("/api/v1/incidents/{incident_id}/approvals")
+    def decide(incident_id: str, body: DecisionRequest, request: Request,
+               if_match: int | None = Header(default=None, alias="If-Match"),
+               idempotency_key: str | None = Header(default=None, alias="Idempotency-Key")):
+        actor = trusted_actor(request)
+        command = CommandRequest("decision", incident_id, None, payload=body.model_dump())
+        return command_response(app.state.command_service.handle(
+            command, actor, if_match, idempotency_key or ""))
+
+    @app.post("/api/v1/incidents/{incident_id}/control")
+    def control(incident_id: str, body: ControlRequest, request: Request,
+                if_match: int | None = Header(default=None, alias="If-Match"),
+                idempotency_key: str | None = Header(default=None, alias="Idempotency-Key")):
+        actor = trusted_actor(request)
+        command = CommandRequest("control", incident_id, None,
+                                 payload={"level": body.level.value})
+        return command_response(app.state.command_service.handle(
+            command, actor, if_match, idempotency_key or ""))
+
+    @app.patch("/api/v1/incidents/{incident_id}")
+    def transition(incident_id: str, body: TransitionRequest, request: Request,
+                   if_match: int | None = Header(default=None, alias="If-Match"),
+                   idempotency_key: str | None = Header(default=None, alias="Idempotency-Key")):
+        actor = trusted_actor(request)
+        command = CommandRequest("transition", incident_id, None,
+                                 payload={"lifecycle": body.lifecycle.value})
+        return command_response(app.state.command_service.handle(
+            command, actor, if_match, idempotency_key or ""))
+
+    @app.put("/api/v1/controls/kill-switch")
+    def kill(body: KillRequest, request: Request,
+             if_match: int | None = Header(default=None, alias="If-Match"),
+             idempotency_key: str | None = Header(default=None, alias="Idempotency-Key")):
+        actor = trusted_actor(request)
+        command = CommandRequest("kill", None, None, payload=body.model_dump())
+        return command_response(app.state.command_service.handle(
+            command, actor, if_match, idempotency_key or ""))
+
+    @app.post("/api/v1/incidents/{incident_id}/actions")
+    def reserve_action(incident_id: str, body: ActionRequest, request: Request,
+                       if_match: int | None = Header(default=None, alias="If-Match"),
+                       idempotency_key: str | None = Header(default=None, alias="Idempotency-Key")):
+        actor = trusted_actor(request)
+        command = CommandRequest("reserve_action", incident_id, None,
+                                 payload=body.model_dump())
+        return command_response(app.state.command_service.handle(
+            command, actor, if_match, idempotency_key or ""))
 
     return app
 

@@ -31,14 +31,27 @@ from backend.contracts import (
 def project_incident(events: tuple[EventEnvelope, ...]) -> IncidentView:
     """Rebuild the currently supported provisional view solely from events."""
     first = events[0]
+    lifecycle = LifecycleState.DETECTED
+    decision = HumanDecisionState.PENDING
+    for event in events[1:]:
+        if "lifecycle" in event.payload:
+            lifecycle = LifecycleState(event.payload["lifecycle"])
+        if event.event_type is EventType.APPROVAL_DECIDED:
+            kind = event.payload.get("decision")
+            if kind == "approve":
+                decision = HumanDecisionState.CONFIRMED
+            elif kind == "reject":
+                decision = HumanDecisionState.REJECTED
+            elif kind == "edit":
+                decision = HumanDecisionState.EDITED
     return IncidentView(
         incident_id=first.stream_id,
         run_id=first.run_id,
         as_of=events[-1].recorded_at,
         version=events[-1].stream_version,
-        lifecycle=LifecycleState.DETECTED,
+        lifecycle=lifecycle,
         processing=ProcessingStatus.DEGRADED,
-        decision=HumanDecisionState.PENDING,
+        decision=decision,
         severity=Severity.UNATTRIBUTED,
         severity_reason="Provisional intake; signal evaluation has not run",
         scope=Scope(environment="fixture-replay", service=first.payload.get("service")),

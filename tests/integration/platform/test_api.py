@@ -52,7 +52,13 @@ def test_replay_intake_and_read_routes():
         assert evidence.status_code == 200
         assert evidence.json()["provenance"] == "fixture"
         assert evidence.json()["raw"]["id"] == "MET-A1"
-        assert client.post(f"/api/v1/incidents/{run['incident_id']}/actions", json={}).status_code == 404
+        refused = client.post(f"/api/v1/incidents/{run['incident_id']}/actions", json={
+            "plan_id": "p", "plan_version": 1, "action_id": "a", "target": "t",
+            "operation": "apply_simulated_action", "args": {}, "target_revision": "r",
+            "policy_version": "v", "evidence_refs": ["e"],
+        })
+        assert refused.status_code == 403
+        assert refused.json()["error"] == "FORBIDDEN"
         with _connect() as conn, conn.cursor() as cur:
             cur.execute("SELECT count(*) FROM platform_audit.events WHERE stream_id = %s", (run["incident_id"],))
             assert cur.fetchone()[0] == 3
