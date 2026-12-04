@@ -18,14 +18,20 @@ from typing import Any
 from backend.contracts import (
     AgentBudget,
     AutonomyLevel,
+    ChangePageWithSourceReceipts,
     Clock,
+    DataQuality,
     EvidenceBundle,
     GuardEntry,
     GuardOutcome,
     GuardTrace,
     ObservationDigest,
+    Page,
     RawModelReply,
     Reasoning,
+    Revision,
+    SeriesSet,
+    TraceGraph,
     canonical_payload_digest,
 )
 from backend.intelligence.agent.autonomy import AutonomyController
@@ -37,9 +43,9 @@ from backend.intelligence.agent.budgets import (
 )
 from backend.intelligence.agent.config import AgentConfig
 from backend.intelligence.agent.guardrails import (
+    MAX_RAW_REPLY_BYTES,
     AgentGuardrails,
     GuardedReplyResult,
-    MAX_RAW_REPLY_BYTES,
     merge_guard_traces,
     strict_parse_json_object,
 )
@@ -55,6 +61,35 @@ from backend.intelligence.agent.tools import DEFAULT_TOOL_SPECS, ToolExecutionRe
 from backend.intelligence.agent.trajectory import build_trajectory_step
 
 _RUNTIME_STEP_SCHEMA = "runtime_step_result.v1"
+
+def _read_evidence_refs(value: Any, run_id: str) -> tuple[str, ...]:
+    """Admit source references only from typed read results bound to this run."""
+    refs: list[str] = []
+    if isinstance(value, SeriesSet) and value.quality is not DataQuality.UNAVAILABLE:
+        refs.extend(
+            series.labels.get("source_ref", "")
+            for series in value.series
+            if series.labels.get("run_id") == run_id
+        )
+    elif isinstance(value, Page):
+        refs.extend(
+            item.source_ref
+            for item in value.items
+            if getattr(item, "run_id", None) == run_id
+            and isinstance(getattr(item, "source_ref", None), str)
+        )
+    elif isinstance(value, ChangePageWithSourceReceipts):
+        refs.extend(item.source_ref for item in value.items if item.run_id == run_id)
+    elif isinstance(value, Revision):
+        refs.extend(item.source_ref for item in value.changes if item.run_id == run_id)
+    elif isinstance(value, TraceGraph):
+        refs.extend(
+            span.attributes.get("source_ref", "")
+            for span in value.spans
+            if span.attributes.get("run_id") == run_id
+        )
+    return tuple(dict.fromkeys(ref for ref in refs if isinstance(ref, str) and ref.strip()))
+
 
 _TERMINAL_STOP_BY_ERROR: dict[str, AgentStopReason] = {
     "KILL_SWITCH_ACTIVE": AgentStopReason.KILL_SWITCH_ACTIVE,
@@ -143,6 +178,7 @@ def parse_model_reply(
     # When called standalone without an AgentConfig, build a read+propose+write spec-aligned
     # allowlist config from DEFAULT_TOOL_SPECS while still enforcing the single authoritative
     # strict JSON parser, policy-spoof check, typed schemas, evidence grounding, and write block.
+    from backend.contracts import AgentBudget
     from backend.intelligence.agent.config import (
         ApprovalPolicy,
         AutonomyPolicy,
@@ -150,7 +186,6 @@ def parse_model_reply(
         ReasoningSettings,
         ToolAllowlist,
     )
-    from backend.contracts import AgentBudget
 
     default_cfg = AgentConfig(
         reasoning=ReasoningSettings(adapter="rules", llm=LlmSettings()),
@@ -279,7 +314,7 @@ class AgentLoop:
             return current, None
         try:
             updated = refresher()
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - fail closed on injected refresher failures
             return None, f"Trusted runtime refresh failed: {type(exc).__name__}"
         if not isinstance(updated, ToolRuntimeContext):
             return None, "Trusted runtime refresher returned invalid context."
@@ -402,7 +437,7 @@ class AgentLoop:
                     input_guard.sanitized_history,
                     step_context,
                 )
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - fail closed on injected reasoning failures
                 now_mono = self._clock.monotonic_elapsed()
                 step = build_trajectory_step(
                     run_id=obs.run_id,
@@ -674,6 +709,11 @@ class AgentLoop:
             exec_res: ToolExecutionResult = self._registry.execute(proposal, current_runtime)
             end_mono = self._clock.monotonic_elapsed()
             elapsed_end = tracker.elapsed_seconds()
+            read_refs = (
+                _read_evidence_refs(exec_res.value, current_runtime.run_context.run_id)
+                if exec_res.ok and tool_cat == ToolCategory.READ
+                else ()
+            )
 
             # Reliability Guard: Never auto-retry ambiguous external effects without reconciliation
             ambiguous_check = tracker.check_ambiguous_effect(
@@ -728,7 +768,7 @@ class AgentLoop:
                 result_ref = (
                     exec_res.outcome.command_id
                     if exec_res.outcome is not None
-                    else f"tool:{proposal.tool_name}:step-{step_index}"
+                    else (read_refs[0] if read_refs else f"tool:{proposal.tool_name}:step-{step_index}")
                 )
                 error_text = None
                 if tool_cat == ToolCategory.WRITE and proposal.arguments.get("dry_run") is not True:
@@ -752,14 +792,19 @@ class AgentLoop:
                     error_code=exec_res.error_code,
                 )
             )
-            if exec_res.gap is not None and exec_res.gap.code not in obs.gaps:
+            admitted_read_refs = read_refs if evidence_bundle is None else ()
+            next_refs = tuple(dict.fromkeys((*obs.evidence_refs, *admitted_read_refs)))
+            next_gaps = (obs.gaps + (exec_res.gap.code,)
+                         if exec_res.gap is not None and exec_res.gap.code not in obs.gaps
+                         else obs.gaps)
+            if next_refs != obs.evidence_refs or next_gaps != obs.gaps:
                 obs = ObservationDigest(
                     run_id=obs.run_id,
                     incident_id=obs.incident_id,
                     step_index=step_index + 1,
                     summary=obs.summary,
-                    evidence_refs=obs.evidence_refs,
-                    gaps=obs.gaps + (exec_res.gap.code,),
+                    evidence_refs=next_refs,
+                    gaps=next_gaps,
                 )
 
             step_guard_trace = merge_guard_traces(
@@ -821,8 +866,8 @@ class AgentLoop:
 
 
 __all__ = [
-    "AgentLoop",
     "MAX_RAW_REPLY_BYTES",
+    "AgentLoop",
     "ParsedModelReply",
     "parse_model_reply",
     "strict_parse_json_object",

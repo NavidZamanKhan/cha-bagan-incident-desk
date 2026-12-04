@@ -211,3 +211,39 @@ CREATE TABLE IF NOT EXISTS platform_audit.saga_steps (
     updated_at timestamptz NOT NULL DEFAULT now(),
     PRIMARY KEY (saga_id, step_index)
 );
+
+-- Step 12 independent verification and human closure records.
+CREATE TABLE IF NOT EXISTS platform_audit.verifications (
+    verification_id text PRIMARY KEY,
+    incident_id text NOT NULL,
+    run_id text NOT NULL,
+    stream_version bigint NOT NULL CHECK (stream_version > 0),
+    action_ref text NOT NULL,
+    sync_ref text,
+    cause_removed boolean,
+    deployment_synced boolean,
+    symptom_resolved boolean,
+    hold_start timestamptz,
+    hold_end timestamptz,
+    coverage double precision,
+    sli_refs jsonb NOT NULL DEFAULT '[]'::jsonb,
+    disposition text NOT NULL CHECK (disposition IN ('pass', 'hold', 'fail', 'unknown')),
+    remaining_gap text,
+    policy_version text NOT NULL DEFAULT 'v0.1',
+    recorded_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS platform_audit.incident_closures (
+    closure_id text PRIMARY KEY,
+    incident_id text NOT NULL,
+    verified_ref text NOT NULL REFERENCES platform_audit.verifications(verification_id),
+    stream_version bigint NOT NULL CHECK (stream_version > 0),
+    actor_subject text NOT NULL,
+    actor_role text NOT NULL,
+    rationale text NOT NULL,
+    config_version text NOT NULL,
+    incident_budget jsonb,
+    closed_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS incident_closures_incident_idx
+    ON platform_audit.incident_closures (incident_id, stream_version);

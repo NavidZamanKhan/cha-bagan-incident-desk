@@ -1,9 +1,9 @@
 """Allowlisted typed tool registry with deep validation and L0-L3 enforcement."""
 
-from collections.abc import Mapping
 import copy
-from dataclasses import dataclass
 import math
+from collections.abc import Mapping
+from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any
 
@@ -360,7 +360,7 @@ class ToolRegistry:
 
         try:
             args_copy = copy.deepcopy(dict(proposal.arguments))
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - untrusted arguments must fail closed
             return ToolExecutionResult(
                 ok=False,
                 tool_name=spec.name,
@@ -519,7 +519,8 @@ class ToolRegistry:
             incident_id=runtime.incident_id,
             run_id=runtime.run_context.run_id,
             target=args.get("entity"),
-            payload={"proposal_id": proposal.proposal_id, **dict(args)},
+            payload={"proposal_id": proposal.proposal_id, **dict(args),
+                     "evidence_refs": list(proposal.evidence_refs)},
             dry_run=False,
         )
         outcome = self._deps.incident_command.handle(
