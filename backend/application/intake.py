@@ -7,6 +7,7 @@ from typing import Any
 from uuid import uuid4
 
 from backend.adapters.telemetry.runtime import current_correlation_id, current_trace_id
+from backend.application.corrections import attribution_from_correction, correction_from_event
 from backend.contracts import (
     Actor,
     ActorRole,
@@ -73,10 +74,15 @@ def project_incident(events: tuple[EventEnvelope, ...]) -> IncidentView:
     sli_refs: tuple[str, ...] = ()
     budget: ErrorBudget | None = None
     sli_integrated = False
-    projected_severity: Severity | None = None
-    projected_sev_reason: str | None = None
-    projected_impact: ImpactSummary | None = None
+    severity = Severity.UNATTRIBUTED
+    impact = None
+    severity_reason = None
+    attribution = None
     for event in events[1:]:
+        if event.event_type is EventType.SEVERITY_CHANGED and not event.payload.get("simulated"):
+            severity = Severity(event.payload["severity"])
+            severity_reason = str(event.payload["severity_reason"])
+            impact = ImpactSummary(**event.payload["impact"])
         if "lifecycle" in event.payload:
             lifecycle = LifecycleState(event.payload["lifecycle"])
         if event.event_type is EventType.INDICATOR_COMPUTED and not event.payload.get("simulated"):
@@ -154,13 +160,19 @@ def project_incident(events: tuple[EventEnvelope, ...]) -> IncidentView:
         elif (event.event_type is EventType.ATTRIBUTION_CORRECTED
               and event.payload.get("learning_only") is not True):
             decision = HumanDecisionState.TAKEN_OVER
+            if "after" in event.payload:
+                try:
+                    attribution = attribution_from_correction(correction_from_event(event))
+                except (TypeError, ValueError):
+                    # Preserve legacy decision events without asserting a validated attribution.
+                    pass
     gaps = (
         ("INVESTIGATION_ENGINE_PENDING",)
         if sli_integrated
         else ("SIGNAL_ENGINE_PENDING", "INVESTIGATION_ENGINE_PENDING")
     )
     degraded = () if sli_integrated else ("contract-doubles",)
-    sev_reason = projected_sev_reason or (
+    sev_reason = (
         "SLI evaluated; causal attribution and impact classification pending"
         if sli_integrated
         else "Provisional intake; signal evaluation has not run"
@@ -178,11 +190,12 @@ def project_incident(events: tuple[EventEnvelope, ...]) -> IncidentView:
         lifecycle=lifecycle,
         processing=ProcessingStatus.DEGRADED,
         decision=decision,
-        severity=projected_severity or Severity.UNATTRIBUTED,
-        severity_reason=sev_reason,
+        severity=severity,
+        severity_reason=severity_reason or sev_reason,
         scope=Scope(environment=env_name, service=first.payload.get("service")),
-        impact=projected_impact,
+        impact=impact,
         sli_refs=sli_refs,
+        attribution=attribution,
         verification=verification,
         budget=budget,
         gaps=gaps,

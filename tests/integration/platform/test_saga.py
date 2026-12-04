@@ -302,15 +302,16 @@ def test_disposable_gitea_gitops_saga_lifecycle_and_compensation_pending_vs_conf
                       "description": "TEST STATUS ONLY"},
             ).status_code == 201
 
-            # Pass 2: resumes Saga -> merges PR -> observes Git head != deployment sync -> holds verify.
+            # Pass 2: merges PR; unknown deployment sync cannot prove cause removal.
             r2 = coord.run_gitops_saga(
                 saga_id, inc_id, run_id, lead, cmd, snapshot=snap,
                 required_checks=("test/step11-ci",),
             )
             assert r2.saga.status == "verifying"
-            assert r2.saga.cause_removed is True
+            assert r2.saga.cause_removed is None
             assert r2.saga.deployment_synced is None  # Git merge != cluster deployment sync!
-            assert r2.saga.symptom_resolved is None   # Verifier unavailable -> held honestly!
+            assert r2.saga.symptom_resolved is None   # No post-fix signal -> held honestly.
+            assert r2.saga.failure_reason == "SYNC_UNKNOWN"
 
             # Post-merge compensation opens compensating PR -> MUST be compensation_pending (NEVER compensated!).
             comp = coord.compensate(saga_id, lead, snapshot=snap, reason="POST_MERGE_ROLLBACK")

@@ -7,10 +7,11 @@ import json
 import os
 from collections.abc import Callable, Mapping
 from contextlib import asynccontextmanager
-from datetime import UTC, datetime
+from dataclasses import asdict, replace
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from time import perf_counter
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 from uuid import uuid4
 
 import psycopg
@@ -19,7 +20,7 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPBearer
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.responses import JSONResponse, Response
 
@@ -47,6 +48,10 @@ from backend.adapters.telemetry.synthetic_generator import (
     SyntheticValidationError,
     synthetic_catalog,
 )
+from backend.adapters.verification.live_queries import (
+    LokiRequestLogQuery,
+    PrometheusRequestMetricsQuery,
+)
 from backend.api.auth import BearerIdentities
 from backend.application.agent_bridge import (
     AgentInvestigationService,
@@ -57,6 +62,7 @@ from backend.application.agent_bridge import (
 from backend.application.alerts import AlertPolicy, PlatformAlertService
 from backend.application.analytics import build_incident_analytics
 from backend.application.commands import PlatformIncidentCommand
+from backend.application.corrections import correction_from_event
 from backend.application.intake import (
     ReplayIntake,
     infer_edge_service,
@@ -66,11 +72,16 @@ from backend.application.intake import (
 )
 from backend.application.learning import InvalidCorrection, LearningService, latest_review
 from backend.application.pipeline import PipelineComponents, PipelineOrchestrator, pipeline_progress
+from backend.application.postfix_live import LivePostFixSource, receipt_binding_digest
 from backend.application.safety_context import build_safety_snapshot, planned_action_from_command
 from backend.application.sli_bridge import build_signals_sli_callables
 from backend.application.slo_config import load_raw_slo_config
 from backend.application.synthetic import SyntheticIncidentService, SyntheticRunRegistry
-from backend.application.verification import HoldPolicy, RecoveryVerificationService
+from backend.application.verification import (
+    HoldPolicy,
+    PostFixEvidence,
+    RecoveryVerificationService,
+)
 from backend.contracts import (
     Actor,
     ActorRole,
@@ -104,8 +115,6 @@ from backend.contracts import (
     RunStatus,
     SafetySnapshot,
     Scope,
-    SliEvaluation,
-    SliMethod,
     StaleVersionError,
     SyncObservation,
     TimeWindow,
@@ -113,12 +122,14 @@ from backend.contracts import (
     canonical_payload_digest,
 )
 from backend.domain.safety import evaluate_guards
+from backend.domain.signals.impact import measure_impact
 from backend.intelligence.agent.brief import build_incident_brief
 from backend.intelligence.agent.pir import format_pir_markdown
 from backend.intelligence.agent.recommendations import (
     build_candidate_actions,
     format_recommendation_item,
 )
+from backend.intelligence.evidence.correlator import correlate
 
 _ROOT = Path(__file__).resolve().parents[2] / "fixtures" / "corrected"
 _INDEX = _ROOT / "index.json"
@@ -146,7 +157,7 @@ class InvestigateRequest(BaseModel):
     focus: Literal["all", "metrics", "logs", "traces", "changes"] = "all"
 
 
-class CorrectionRequest(BaseModel):
+class ReviewCorrectionRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     before_ref: str = Field(min_length=1, max_length=256)
     after_ref: str = Field(min_length=1, max_length=256)
@@ -196,6 +207,17 @@ class DecisionRequest(BaseModel):
         return parsed.astimezone(UTC).isoformat()
 
 
+class ProposalCorrectionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    proposal_ref: str = Field(min_length=1)
+    after: dict = Field(min_length=1)
+    evidence_refs: list[str] = Field(min_length=1)
+    rationale: str = Field(min_length=1)
+    before: dict | None = None
+    feature_signature: str | None = None
+    supersedes: str | None = None
+
+
 class KillRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     enabled: bool
@@ -215,14 +237,9 @@ class TransitionRequest(BaseModel):
 
 class SliSampleInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    id: str
     window_start: str
     window_end: str
-    good: int | None = None
-    bad: int | None = None
-    total: int | None = None
-    objective: float = 0.999
-    coverage: float | None = 1.0
+    request_observations: list[dict]
 
 
 class SyncInput(BaseModel):
@@ -301,6 +318,9 @@ def create_app(
     hold_policy: HoldPolicy | None = None,
     notification_port: Notification | None = None,
     alert_policy: AlertPolicy | None = None,
+    post_fix_source: Callable[[str, Run, str], PostFixEvidence | None] | None = None,
+    live_post_fix_source: Callable[[str, Run, EventEnvelope, Scope], PostFixEvidence | None] | None = None,
+    trusted_sync_source: Callable[[str, Run, EventEnvelope], SyncObservation | None] | None = None,
 ) -> FastAPI:
     configured_pg = "CHA_BAGAN_PG_PASSWORD_FILE" in os.environ
     backend = os.getenv("CHA_BAGAN_STORE_BACKEND") or ("postgres" if configured_pg else "memory")
@@ -310,6 +330,13 @@ def create_app(
         raise ValueError("PostgreSQL mode requires CHA_BAGAN_PG_PASSWORD_FILE")
     audit_store = (PostgresAuditStore(project_incident) if backend == "postgres"
                    else MemoryAuditStore(project_incident))
+    live_metrics_url = os.getenv("CHA_BAGAN_POSTFIX_PROMETHEUS_URL")
+    live_logs_url = os.getenv("CHA_BAGAN_POSTFIX_LOKI_URL")
+    if live_post_fix_source is None and live_metrics_url and live_logs_url:
+        live_post_fix_source = LivePostFixSource(
+            PrometheusRequestMetricsQuery(live_metrics_url),
+            LokiRequestLogQuery(live_logs_url),
+        )
     auth_file = os.getenv("CHA_BAGAN_AUTH_PRINCIPALS_FILE")
     identities = BearerIdentities(auth_file) if auth_file else None
 
@@ -430,6 +457,7 @@ def create_app(
         action_provider=planned_action_from_command,
         authoritative_guard=True,
         max_actions_per_hour=3,
+        may_access_scope=(identities.may_access if identities else None),
     )
     app.state.agent_service = AgentInvestigationService(
         app.state.command_service,
@@ -505,6 +533,8 @@ def create_app(
             mode="integrated",
             normalize_requests=signals_sli[0],
             evaluate_sli=signals_sli[1],
+            correlate=correlate,
+            measure_impact=measure_impact,
         )
     profiles = pipeline_profiles or default_profiles
     selected_profile = os.getenv("CHA_BAGAN_PIPELINE_PROFILE", "contract_double")
@@ -584,6 +614,7 @@ def create_app(
         idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
     ):
         actor = trusted_actor(request)
+        require_scope(actor, Scope(environment="synthetic-generated", service="payments-api"))
         if idempotency_key is not None and (not idempotency_key.strip() or len(idempotency_key) > 256):
             return error_response(
                 422,
@@ -591,11 +622,49 @@ def create_app(
                 "Invalid Idempotency-Key",
                 "Idempotency-Key must be a non-empty string up to 256 characters",
             )
+
+        def _snapshot_for_pipeline(
+            inc_id: str,
+            run_obj: Run,
+            telemetry_dict: dict[str, Any],
+            ev_tuple: tuple[EventEnvelope, ...],
+        ):
+            revs = telemetry_dict.get("config_revisions") or ()
+            rev = revs[0] if revs and isinstance(revs[0], dict) else None
+            if rev is None or not ev_tuple:
+                return None
+            cmd = CommandRequest(
+                command_type="open_revert_pr",
+                incident_id=inc_id,
+                run_id=run_obj.id,
+                payload={
+                    "target": rev.get("object_name") or rev.get("target"),
+                    "target_revision": rev.get("commit_sha") or rev.get("revision"),
+                    "evidence_refs": list(ev_tuple[0].evidence_refs[:1]),
+                },
+            )
+            return build_safety_snapshot(
+                cmd,
+                actor,
+                run_obj,
+                ev_tuple,
+                telemetry_dict,
+                app.state.auth_ledger.get_autonomy_level(inc_id),
+                app.state.auth_ledger.get_kill_state(),
+            )
+
+        syn_components = (
+            profiles[selected_profile]
+            if pipeline_profiles is not None
+            else None
+        )
         try:
             return app.state.synthetic_service.generate_incident(
                 body.model_dump(),
                 actor=actor,
+                components=syn_components,
                 idempotency_key=idempotency_key,
+                safety_snapshot_factory=_snapshot_for_pipeline,
             )
         except SyntheticValidationError as exc:
             return error_response(
@@ -635,6 +704,15 @@ def create_app(
             service=infer_edge_service(fixture),
         )
         components = profiles[selected_profile]
+        if pipeline_profiles is None and selected_profile == "signals_real":
+            fixture_queries = build_fixture_queries(fixture, persisted.dataset_ref)
+            components = replace(
+                components,
+                queries=Queries(
+                    fixture_queries.metrics, fixture_queries.logs, fixture_queries.traces,
+                    FixtureChangeEventAdapter.from_fixture_dict(fixture),
+                ),
+            )
         rows = None
         if components.normalize_requests is not None:
             block = fixture["request_observations"]
@@ -670,19 +748,25 @@ def create_app(
                 "store_mode": app.state.store_mode}
 
     @app.get("/api/v1/incidents")
-    def incidents(store: Store):
-        return {"items": [jsonable_encoder(store.load_projection(event.stream_id))
+    def incidents(request: Request, store: Store):
+        return {"items": [jsonable_encoder(visible_view(store.load_projection(event.stream_id), request))
                           for event in store.list_intake_events()], "next_cursor": None}
 
     @app.get("/api/v1/incidents/{incident_id}")
-    def incident(incident_id: str, store: Store):
+    def incident(incident_id: str, request: Request, store: Store):
         view = store.load_projection(incident_id)
         if view is None:
             raise HTTPException(404, "Incident not found")
-        return jsonable_encoder(view)
+        return jsonable_encoder(visible_view(view, request))
 
     @app.get("/api/v1/history/{entity_id}")
-    def history(entity_id: str, store: Store):
+    def history(entity_id: str, request: Request, store: Store):
+        actor = trusted_actor(request)
+        view = store.load_projection(entity_id)
+        if view is not None:
+            require_scope(actor, view.scope)
+        elif actor.role not in (ActorRole.SRE_ON_CALL, ActorRole.SRE_LEAD):
+            raise HTTPException(403, "Incident-scoped read required")
         events = store.read(entity_id)
         if not events:
             raise HTTPException(404, "History not found")
@@ -785,11 +869,11 @@ def create_app(
         return jsonable_encoder({**result, "learning_review": latest_review(store.read(incident_id))})
 
     @app.get("/api/v1/incidents/{incident_id}/brief")
-    def get_incident_brief(incident_id: str, store: Store):
+    def get_incident_brief(incident_id: str, request: Request, store: Store):
         events = store.read(incident_id)
         if not events:
             raise HTTPException(404, "Incident not found")
-        view = store.load_projection(incident_id)
+        view = visible_view(store.load_projection(incident_id), request)
         if view is None:
             raise HTTPException(404, "Incident not found")
         provenance = str(events[0].payload.get("provenance") or "fixture")
@@ -942,6 +1026,21 @@ def create_app(
                                       "detail": "No verified server-side identity was supplied"})
         return actor
 
+    def require_scope(actor: Actor, scope: Scope) -> None:
+        allowed = (identities.may_access(actor, scope) if identities else
+                   actor.role in (ActorRole.SRE_ON_CALL, ActorRole.SRE_LEAD))
+        if not allowed:
+            raise HTTPException(403, "Actor is not authorized for this incident scope")
+
+    def visible_view(view, request: Request):
+        if view is None or view.attribution is None or view.attribution.correction_ref is None:
+            return view
+        try:
+            require_scope(trusted_actor(request), view.scope)
+        except HTTPException:
+            return replace(view, attribution=None)
+        return view
+
     @app.post(
         "/api/v1/session",
         dependencies=[Depends(HTTPBearer(auto_error=False))],
@@ -950,16 +1049,19 @@ def create_app(
     def session(request: Request) -> Actor:
         return trusted_actor(request)
 
-    @app.post("/api/v1/incidents/{incident_id}/corrections", status_code=201,
-              dependencies=[Depends(HTTPBearer(auto_error=False))])
-    def correct_review(
-        incident_id: str, body: CorrectionRequest, request: Request,
-        if_match: int = Header(alias="If-Match", ge=1),
-        idempotency_key: str = Header(alias="Idempotency-Key", min_length=1, max_length=256),
-    ) -> Correction:
-        actor = trusted_actor(request)
+    def _handle_review_correction(
+        incident_id: str,
+        body: ReviewCorrectionRequest,
+        actor: Actor,
+        if_match: int | None,
+        idempotency_key: str | None,
+    ) -> JSONResponse:
+        if if_match is None or if_match < 1:
+            raise HTTPException(422, "If-Match header >= 1 is required")
+        if not idempotency_key or len(idempotency_key) > 256:
+            raise HTTPException(422, "Idempotency-Key header (1..256 chars) is required")
         try:
-            return app.state.command_service.correct_review(
+            correction = app.state.command_service.correct_review(
                 incident_id, actor, if_match, idempotency_key, **body.model_dump(),
             )
         except PermissionError as exc:
@@ -969,6 +1071,17 @@ def create_app(
             raise HTTPException(404, "Incident not found") from exc
         except (InvalidCorrection, ValueError) as exc:
             raise HTTPException(422, str(exc)) from exc
+        return JSONResponse(status_code=201, content=jsonable_encoder(correction))
+
+    @app.post("/api/v1/incidents/{incident_id}/learning/corrections", status_code=201,
+              dependencies=[Depends(HTTPBearer(auto_error=False))])
+    def correct_review_alias(
+        incident_id: str, body: ReviewCorrectionRequest, request: Request,
+        if_match: int = Header(alias="If-Match", ge=1),
+        idempotency_key: str = Header(alias="Idempotency-Key", min_length=1, max_length=256),
+    ):
+        actor = trusted_actor(request)
+        return _handle_review_correction(incident_id, body, actor, if_match, idempotency_key)
 
     @app.get("/api/v1/incidents/{incident_id}/learning")
     def learning_decision(incident_id: str, store: Store):
@@ -1021,6 +1134,52 @@ def create_app(
         return command_response(app.state.command_service.handle(
             command, actor, if_match, idempotency_key or ""))
 
+    @app.post("/api/v1/incidents/{incident_id}/corrections",
+              dependencies=[Depends(HTTPBearer(auto_error=False))])
+    def record_correction(incident_id: str, body: dict[str, Any], request: Request,
+                          if_match: int | None = Header(default=None, alias="If-Match"),
+                          idempotency_key: str | None = Header(default=None, alias="Idempotency-Key")):
+        actor = trusted_actor(request)
+        if "proposal_ref" in body or "after" in body:
+            try:
+                parsed = ProposalCorrectionRequest.model_validate(body)
+            except ValidationError as exc:
+                raise RequestValidationError(exc.errors()) from exc
+            command = CommandRequest("record_correction", incident_id, None,
+                                     payload=parsed.model_dump())
+            return command_response(app.state.command_service.handle(
+                command, actor, if_match, idempotency_key or ""))
+        try:
+            parsed_review = ReviewCorrectionRequest.model_validate(body)
+        except ValidationError as exc:
+            raise RequestValidationError(exc.errors()) from exc
+        return _handle_review_correction(incident_id, parsed_review, actor, if_match, idempotency_key)
+
+    @app.get("/api/v1/incidents/{incident_id}/corrections")
+    def corrections(incident_id: str, request: Request, store: Store):
+        actor = trusted_actor(request)
+        view = store.load_projection(incident_id)
+        if view is None:
+            raise HTTPException(404, "Incident not found")
+        require_scope(actor, view.scope)
+        events = store.read(incident_id)
+        if not events:
+            raise HTTPException(404, "Incident not found")
+        items = []
+        for event in events:
+            if event.event_type is not EventType.ATTRIBUTION_CORRECTED:
+                continue
+            try:
+                correction = correction_from_event(event)
+            except (TypeError, ValueError):
+                continue
+            items.append({"event_id": event.event_id, "run_id": event.run_id,
+                          "recorded_at": event.recorded_at, "actor": jsonable_encoder(event.actor),
+                          "proposal_ref": event.payload["proposal_ref"],
+                          "correction": jsonable_encoder(correction),
+                          "evidence_refs": event.evidence_refs})
+        return {"items": jsonable_encoder(items), "next_cursor": None}
+
     @app.post("/api/v1/incidents/{incident_id}/control")
     def control(incident_id: str, body: ControlRequest, request: Request,
                 if_match: int | None = Header(default=None, alias="If-Match"),
@@ -1058,7 +1217,7 @@ def create_app(
         expected = if_match if if_match is not None else events[-1].stream_version
         key = idempotency_key or f"verify-{uuid4()}"
         receipt = EffectReceipt(
-            command_id=f"ver-cmd-{incident_id}",
+            command_id=f"ver-cmd-{incident_id}-{canonical_payload_digest(key)[:12]}",
             status=ReceiptStatus.APPLIED,
             effect_key=body.action_ref,
             target=body.target,
@@ -1075,23 +1234,152 @@ def create_app(
             )
             if body.sync_observation is not None else None
         )
-        samples = tuple(
-            SliEvaluation(
-                id=item.id,
-                scope=Scope(environment="post-effect", service=body.target),
-                objective=item.objective,
-                method=SliMethod.OCCURRENCES,
-                window=TimeWindow(item.window_start, item.window_end),
-                good=item.good,
-                bad=item.bad,
-                total=item.total,
-                unit="requests",
-                coverage=item.coverage,
-                quality=DataQuality.MEASURED if item.total else DataQuality.UNAVAILABLE,
-                config_version="contract-v0.1",
-            )
-            for item in body.post_effect_sli
+        samples = []
+        provenance = None
+        run = run_from_event(events[0])
+        action_events = tuple(
+            event for event in events
+            if event.event_type is EventType.ACTION_EXECUTED
+            and event.payload.get("effect_key") == body.action_ref
         )
+        action_event = action_events[-1] if action_events else None
+        incident_scope = store.load_projection(incident_id).scope
+        try:
+            evidence = (
+                post_fix_source(incident_id, run, body.action_ref)
+                if post_fix_source is not None and action_event is not None else
+                live_post_fix_source(incident_id, run, action_event, incident_scope)
+                if live_post_fix_source is not None and action_event is not None else None
+            )
+        except Exception:  # noqa: BLE001 - a failed telemetry adapter cannot authorize closure
+            evidence = None
+        if not isinstance(evidence, PostFixEvidence):
+            evidence = None
+        if evidence is not None and evidence.source == "telemetry":
+            action_payload = action_event.payload if action_event is not None else {}
+            if (action_event is None or evidence.incident_id != incident_id
+                    or evidence.scope != incident_scope
+                    or evidence.action_event_id != action_event.event_id
+                    or evidence.action_receipt_digest != receipt_binding_digest(action_event)
+                    or not evidence.metric_digest
+                    or action_payload.get("simulated") is not False
+                    or action_payload.get("external_execution") is not True
+                    or not action_payload.get("target")
+                    or not action_payload.get("provider_ref")
+                    or not action_payload.get("applied_at")):
+                evidence = None
+            else:
+                receipt = EffectReceipt(
+                    command_id=f"ver-cmd-{incident_id}-{canonical_payload_digest(key)[:12]}",
+                    status=ReceiptStatus.APPLIED,
+                    effect_key=body.action_ref,
+                    target=str(action_payload["target"]),
+                    provider_ref=str(action_payload["provider_ref"]),
+                    applied_at=str(action_payload["applied_at"]),
+                )
+                try:
+                    trusted_sync = (trusted_sync_source(incident_id, run, action_event)
+                                    if trusted_sync_source is not None else None)
+                    sync_at = (datetime.fromisoformat(trusted_sync.observed_at)
+                               if trusted_sync is not None else None)
+                    if (not isinstance(trusted_sync, SyncObservation)
+                            or trusted_sync.target != receipt.target
+                            or not action_payload.get("desired_sha")
+                            or trusted_sync.desired_sha != action_payload["desired_sha"]
+                            or trusted_sync.applied_sha != trusted_sync.desired_sha
+                            or sync_at < datetime.fromisoformat(str(action_payload["applied_at"]))
+                            or sync_at is None or sync_at.tzinfo is None
+                            or not 0 <= (datetime.now(UTC) - sync_at).total_seconds() <= 300):
+                        trusted_sync = None
+                    sync_obs = trusted_sync
+                except (TypeError, ValueError, OSError):
+                    sync_obs = None
+        if signals_sli is not None and evidence is not None:
+            now = datetime.now(UTC)
+            try:
+                observed_at = datetime.fromisoformat(evidence.observed_at)
+                replay_end = datetime.fromisoformat(run.original_window.end)
+                action_at = datetime.fromisoformat(
+                    str(action_event.payload["applied_at"])
+                    if evidence.source == "telemetry" else action_events[-1].occurred_at
+                )
+                if any(value.tzinfo is None for value in (observed_at, replay_end, action_at)):
+                    raise ValueError("Provenance timestamps require a timezone")
+                if (evidence.run_id != run.id or evidence.action_ref != body.action_ref
+                        or evidence.source not in ("telemetry", "fixture-replay")
+                        or not evidence.source_ref or not evidence.samples
+                        or not 0 <= (now - observed_at).total_seconds() <= 300):
+                    raise ValueError("Post-fix evidence is missing, stale, or mismatched")
+                if evidence.source == "fixture-replay":
+                    if (run.adapter_profile != "fixture-corrected"
+                            or evidence.fixture_hash != run.source_hash
+                            or evidence.source_ref != f"fixture:{run.dataset_ref}:post-fix"):
+                        raise ValueError("Fixture replay provenance does not match intake")
+                elif evidence.fixture_hash is not None:
+                    raise ValueError("Telemetry must not carry fixture provenance")
+                if len(evidence.samples) < 3:
+                    raise ValueError("Three contiguous post-fix samples are required")
+                source_rows = [
+                    {"window": asdict(item.window), "rows": item.rows}
+                    for item in evidence.samples
+                ]
+                if canonical_payload_digest({"samples": source_rows}) != evidence.source_digest:
+                    raise ValueError("Post-fix evidence digest does not match source rows")
+                previous_end = None
+                for item in evidence.samples:
+                    start = datetime.fromisoformat(item.window.start)
+                    end = datetime.fromisoformat(item.window.end)
+                    window_floor = replay_end if evidence.source == "fixture-replay" else action_at
+                    if (start.tzinfo is None or end.tzinfo is None
+                            or end - start != timedelta(minutes=1)
+                            or start < window_floor
+                            or (evidence.source == "fixture-replay"
+                                and end > replay_end + timedelta(minutes=15))
+                            or (evidence.source == "telemetry"
+                                and end < now - timedelta(minutes=15))
+                            or (evidence.source == "telemetry" and end > observed_at)):
+                        raise ValueError("Post-fix sample is outside its trusted window")
+                    if previous_end is not None and start != previous_end:
+                        raise ValueError("Post-fix samples are not contiguous")
+                    previous_end = end
+            except (TypeError, ValueError, OverflowError):
+                evidence = None
+        if signals_sli is not None and evidence is not None:
+            context = RunContext(
+                run.id, Scope(environment="post-effect", service=events[0].payload.get("service")),
+                datetime.now(UTC).isoformat(), run.config_version, run.adapter_profile, run.id,
+            )
+            for index, item in enumerate(evidence.samples, start=1):
+                window = item.window
+                try:
+                    observations, gaps = signals_sli[0](
+                        item.rows, window, context,
+                    )
+                    if any(not 0 <= observation.offset_s < 60 for observation in observations):
+                        raise ValueError("Observation falls outside post-effect window")
+                except (KeyError, TypeError, ValueError) as exc:
+                    raise HTTPException(422, f"Invalid post-effect observations: {exc}") from exc
+                if gaps:
+                    continue
+                sample = signals_sli[1](observations, window, slo_policy, context)
+                samples.append(replace(sample, id=f"{sample.id}-post-{index}"))
+            if len(samples) == len(evidence.samples):
+                provenance = {
+                    "source": evidence.source,
+                    "source_ref": evidence.source_ref,
+                    "source_digest": evidence.source_digest,
+                    "observed_at": evidence.observed_at,
+                    "fixture_hash": evidence.fixture_hash,
+                    "sample_refs": [sample.id for sample in samples],
+                }
+                if evidence.source == "telemetry":
+                    provenance.update({
+                        "incident_id": incident_id,
+                        "action_event_id": evidence.action_event_id,
+                        "action_receipt_digest": evidence.action_receipt_digest,
+                        "scope": asdict(incident_scope),
+                        "metric_digest": evidence.metric_digest,
+                    })
         base_policy = app.state.verification_service.default_hold_policy
         override_policy = HoldPolicy(
             min_intervals=(body.min_intervals if body.min_intervals is not None
@@ -1104,16 +1392,25 @@ def create_app(
                           else base_policy.require_sync),
             policy_version=base_policy.policy_version,
         )
+        if evidence is not None and evidence.source == "telemetry":
+            override_policy = replace(
+                override_policy,
+                min_intervals=max(3, override_policy.min_intervals),
+                min_hold_seconds=max(180, override_policy.min_hold_seconds),
+                min_coverage=max(0.95, override_policy.min_coverage),
+                require_sync=True,
+            )
         verification, outcome = app.state.verification_service.verify_and_record(
             incident_id,
             events[0].run_id,
             actor,
             receipt,
             sync_obs,
-            samples,
+            tuple(samples),
             expected_version=expected,
             idempotency_key=key,
             hold_policy=override_policy,
+            provenance=provenance,
         )
         if outcome.status is ReceiptStatus.REFUSED:
             command_response(outcome)

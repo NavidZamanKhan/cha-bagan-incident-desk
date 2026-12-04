@@ -10,7 +10,9 @@ from backend.contracts import Actor, ActorRole
 def test_memory_mode_replay_is_explicit_and_idempotent(monkeypatch):
     monkeypatch.delenv("CHA_BAGAN_PG_PASSWORD_FILE", raising=False)
     monkeypatch.setenv("CHA_BAGAN_STORE_BACKEND", "memory")
-    app = create_app()
+    lead = Actor("history-test-lead", ActorRole.SRE_LEAD)
+    app = create_app(actor_provider=lambda _request: lead,
+                     trusted_subjects=frozenset({lead.subject}))
     with TestClient(app) as client:
         ready = client.get("/readyz")
         assert ready.status_code == 200

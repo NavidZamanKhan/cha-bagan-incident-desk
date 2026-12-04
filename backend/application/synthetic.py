@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from collections.abc import Mapping
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 import json
 import os
@@ -48,6 +48,7 @@ from backend.contracts import (
     RunContext,
     RunReading,
     RunStatus,
+    SafetySnapshot,
     Scope,
     StaleVersionError,
     SystemClock,
@@ -179,76 +180,14 @@ class SyntheticIncidentService:
         self.store_mode = store_mode
         self.clock = SystemClock()
 
-    def _record_impact_once(
-        self,
-        incident_id: str,
-        run: Run,
-        impact: ImpactAssessment,
-        sli_id: str,
-        evidence_refs: tuple[str, ...],
-    ) -> None:
-        scope_key = f"synthetic-impact:{incident_id}"
-        idem_key = f"{run.id}:impact"
-        if self.store.lookup_command(scope_key, idem_key) is not None:
-            return
-        digest = canonical_payload_digest({
-            "run_id": run.id,
-            "severity": impact.severity.value,
-            "sli_id": sli_id,
-        })
-        for _ in range(3):
-            events = self.store.read(incident_id)
-            if not events:
-                return
-            version = events[-1].stream_version
-            now = self.clock.now_utc()
-            payload = {
-                "stage": "impact",
-                "stage_status": "complete",
-                "source": "integrated",
-                "simulated": False,
-                "severity": impact.severity.value,
-                "severity_reason": impact.severity_reason,
-                "impact": asdict(impact.impact),
-                "affected_routes": list(impact.affected_routes),
-                "sli_ref": sli_id,
-                "trace_id": current_trace_id(),
-            }
-            event = EventEnvelope(
-                event_id=f"evt-{uuid4()}",
-                stream_id=incident_id,
-                stream_version=version + 1,
-                event_type=EventType.SEVERITY_CHANGED,
-                schema_version=1,
-                occurred_at=run.original_window.end,
-                recorded_at=now,
-                actor=Actor(subject="signal-impact", role=ActorRole.SYSTEM),
-                entity_id=incident_id,
-                correlation_id=current_correlation_id() or run.id,
-                run_id=run.id,
-                payload=payload,
-                evidence_refs=evidence_refs,
-            )
-            reservation = CommandReservation(
-                scope_key=scope_key,
-                idempotency_key=idem_key,
-                payload_digest=digest,
-                command_id=f"cmd-{uuid4()}",
-                status="applied",
-                outcome_payload={"event_id": event.event_id},
-            )
-            try:
-                self.store.commit(incident_id, version, (event,), (reservation,))
-                return
-            except StaleVersionError:
-                continue
-
     def generate_incident(
         self,
         raw_params: Mapping[str, Any],
         *,
         actor: Actor,
+        components: PipelineComponents | None = None,
         idempotency_key: str | None = None,
+        safety_snapshot_factory: Any = None,
     ) -> dict[str, Any]:
         params: SyntheticGenerationParams = validate_generation_params(
             target_service=raw_params.get("target_service"),
@@ -338,52 +277,48 @@ class SyntheticIncidentService:
             traces=base_queries.traces,
             changes=change_adapter,
         )
-        components = PipelineComponents(
-            queries=queries,
-            mode="integrated",
-            normalize_requests=normalize_requests,
-            evaluate_sli=evaluate_sli,
-            correlate=correlate,
+        run_components = (
+            replace(components, queries=queries)
+            if components is not None and (components.attribute is not None or components.plan_recovery is not None)
+            else PipelineComponents(
+                queries=queries,
+                mode="integrated",
+                normalize_requests=normalize_requests,
+                evaluate_sli=evaluate_sli,
+                correlate=correlate,
+                measure_impact=measure_impact,
+            )
         )
 
         block = generated.telemetry["request_observations"]
         rows = tuple(dict(zip(block["columns"], row, strict=True)) for row in block["rows"])
+        safety_snapshot: SafetySnapshot | None = None
+        if safety_snapshot_factory is not None:
+            safety_snapshot = safety_snapshot_factory(
+                incident_id, persisted, generated.telemetry, self.store.read(incident_id),
+            )
         orchestrator = PipelineOrchestrator(
             self.store,
-            components,
+            run_components,
             slo_policy=self.slo_policy,
             learning=self.learning,
         )
-        progress = orchestrator.run(persisted, incident_id, source_rows=rows)
+        progress = orchestrator.run(
+            persisted,
+            incident_id,
+            source_rows=rows,
+            safety_snapshot=safety_snapshot,
+        )
 
-        if orchestrator.last_sli is not None and not replayed:
-            run_context = RunContext(
-                run_id=persisted.id,
-                scope=Scope(environment="synthetic-generated", service=EDGE_SERVICE),
-                as_of=persisted.original_window.end,
-                config_version=persisted.config_version,
-                adapter_profile=persisted.adapter_profile,
-                correlation_id=incident_id,
-            )
-            observations, _ = normalize_requests(rows, persisted.original_window, run_context)
-            impact = measure_impact((), observations, orchestrator.last_sli, run_context)
+        if orchestrator.last_sli is not None and not replayed and self.alert_service is not None:
             events_now = self.store.read(incident_id)
-            ev_refs = events_now[-1].evidence_refs if events_now else ()
-            self._record_impact_once(
-                incident_id,
-                persisted,
-                impact,
-                orchestrator.last_sli.id,
-                ev_refs,
+            intake_refs = events_now[0].evidence_refs if events_now else ()
+            self.alert_service.evaluate_sli_alert(
+                orchestrator.last_sli,
+                incident_id=incident_id,
+                run_id=persisted.id,
+                evidence_refs=intake_refs,
             )
-            if self.alert_service is not None:
-                intake_refs = events_now[0].evidence_refs if events_now else ()
-                self.alert_service.evaluate_sli_alert(
-                    orchestrator.last_sli,
-                    incident_id=incident_id,
-                    run_id=persisted.id,
-                    evidence_refs=intake_refs,
-                )
 
         events_after = self.store.read(incident_id)
         return {

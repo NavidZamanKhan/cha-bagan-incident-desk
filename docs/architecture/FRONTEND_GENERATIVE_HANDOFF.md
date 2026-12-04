@@ -306,3 +306,20 @@ export interface IncidentAnalyticsResponse {
 3. **Honest Uncertainty:** Surface `ATTRIBUTOR_UNAVAILABLE` clearly until Akib's deterministic `attribute()` lands.
 4. **AI Governance:** Highlight `reasoning_adapter`, `fallback_used`, `kill_switch_active` (`L0`), `execution_authorized: false`, and `execution_blockers` so operators never confuse advisory eligibility with execution permission.
 
+---
+
+## 9. Platform Checkpoint `240e11a` Integration & Coordination Status
+
+- **Merged Checkpoint:** `origin/feat/platform-recovery` (`240e11a`) is integrated into `feat/generative-ai`, preserving `measure_impact` (`SEVERITY_CHANGED`), `plan_recovery` (`PLAN_PROPOSED`), `postfix_live`, `visible_view`/`require_scope`, and Sakib's `record_correction` alongside G1–G8 + R14.
+- **Dual-Compatible Corrections Endpoint:** `POST /api/v1/incidents/{id}/corrections` accepts both Sakib's proposal correction payload (`proposal_ref` / `after` → `200 Outcome`) and R14 learning review correction payload (`before_ref` / `after_ref` → `201 Correction`). An explicit alias `POST /api/v1/incidents/{id}/learning/corrections` is also mounted.
+- **Verified SEV-1 & Multi-Window Paging Semantics:**
+  - `backend/domain/signals/evaluation.py`: `evaluate_tier` sets `page_decision=None` when `burn_long` is absent (`None`) and `page_decision=False` when any available window is below `threshold`, preserving strict multi-window paging.
+  - `backend/domain/signals/impact.py`: `decide_severity` classifies `Severity.SEV_1` when `tier.burn_short >= tier.threshold` and `tier.page_decision is not False`, explicitly stating `"short window; long window unknown"` when `burn_long` is unavailable.
+  - `backend/application/alerts.py`: evaluates multi-window `page_decision` when populated and falls back to `short_window_replay_5m` only when `burn_long` is absent.
+- **Remaining Coordination Dependencies (External to `feat/generative-ai`):**
+  1. **`plan_recovery` (Tahmid):** `PlanRecoveryFn` is wired in `backend/application/pipeline.py:493`, but **0 production `def plan_recovery` implementations exist** across `origin/playground`, `origin/feat/signals-domain`, `origin/feat/platform-recovery`, and `origin/feat/evidence-engine`. Advisory `recommendations` (G5) do not replace `plan_recovery`.
+  2. **`attribute` + `gaps` Filter (Akib & Sakib):** Once Akib's `attribute()` is bound into `signals_real`, coordinate `backend/application/pipeline.py` optional-source `gaps` filtering (`SOURCE_NOT_IN_FIXTURE`, `EXEMPLARS_UNAVAILABLE`, `LONG_WINDOW_MISSING`) so `correlate` gaps do not prematurely trigger `EVIDENCE_INSUFFICIENT`.
+  3. **Genuine LLM Inference:** Configure `CHA_BAGAN_LLM_PROVIDER` (`ollama` / `openai_compatible` / `gemini`), `CHA_BAGAN_LLM_MODEL`, `CHA_BAGAN_LLM_ENDPOINT`, and `CHA_BAGAN_LLM_API_KEY` (if remote) in the runtime environment to exercise live evidence-grounded inference via `LLMReasoningAdapter`.
+  4. **PostgreSQL Integration Suite:** Run `pytest tests/integration/platform/ -q` against Sakib's PostgreSQL/Docker stack (`CHA_BAGAN_STORE_BACKEND=postgres` + `DATABASE_URL` / `CHA_BAGAN_PG_DSN`).
+
+
