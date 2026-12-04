@@ -13,6 +13,8 @@ PACKAGE_NAMES = [
     "backend.domain.signals",
     "backend.domain.safety",
     "backend.intelligence",
+    "backend.intelligence.evidence",
+    "backend.intelligence.agent",
     "backend.application",
     "backend.adapters",
     "backend.adapters.telemetry",

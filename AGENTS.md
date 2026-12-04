@@ -4,13 +4,13 @@ This file defines repository rules for AI agents and human contributors.
 
 ## 1. Branch & Integration Policy
 
-- `main` holds stable promoted checkpoints.
+- `main` holds stable, demonstrable promoted checkpoints.
 - `playground` is the shared integration branch (do not use a `dev` branch).
 - Feature work happens only on the assigned feature branches:
-  - `feat/signals-domain` — Navid
-  - `feat/evidence-agent` — Akib
-  - `feat/platform-recovery` — Sakib
-  - `feat/operator-ui` — Tahmid
+  - `feat/signals-domain` — Tahmid (Domain & Safety Engine)
+  - `feat/evidence-engine` — Akib (Evidence & Causal Intelligence)
+  - `feat/platform-recovery` — Sakib (Backend & Infrastructure)
+  - `feat/agent-frontend` — Navid (Agentic AI & Frontend)
 - Merge tested slices into `playground` via reviewed PRs/merges; only green checkpoints are promoted to `main`.
 
 ## 2. Shared Contract Governance
@@ -21,10 +21,10 @@ This file defines repository rules for AI agents and human contributors.
 
 ## 3. Architectural Boundaries
 
-- `backend/domain/` and `backend/intelligence/` must remain pure core modules (importing only Python stdlib and `backend/contracts/`).
+- `backend/domain/` and `backend/intelligence/` (`evidence/` and `agent/`) must remain pure core modules (importing only Python stdlib and `backend/contracts/`).
 - No cross-owner adapter imports; adapters live under `backend/adapters/*` and implement core-owned protocols.
 - No branch calls another branch over HTTP; only `frontend/` communicates with `backend/api/` over HTTP.
-- All state mutations flow through `backend/application/` (`IncidentCommand`).
+- All state mutations flow through `backend/application/` (`IncidentCommand`); `backend/intelligence/agent/` never bypasses authorization or directly mutates incident state.
 
 ## 4. Organizer Assets
 

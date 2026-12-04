@@ -2,27 +2,29 @@
 
 Bounded Agentic AI Incident Commander for a Service Mesh (AI Builders Hackathon 2026 — Team Insomniacs).
 
-> **Current Phase:** Step 0 — Starter skeleton initialized. Shared contract (`docs/contracts/CHA-BAGAN_Contract_v0.1.md`) is a draft awaiting sign-off by all four owners. No domain, AI, persistence, remediation, or dashboard logic is implemented yet.
+> **Current Phase:** Step 0.1 — Team ownership updated and `backend/intelligence/` split into `evidence/` and `agent/`. Shared contract (`docs/contracts/CHA-BAGAN_Contract_v0.1.md`) is a draft awaiting sign-off by all four owners. No domain, AI, persistence, remediation, or dashboard logic is implemented yet.
 
 ## Repository Structure
 
 ```text
 backend/
   contracts/              # Shared DTOs and port protocols (contract-editor owned)
-  domain/
+  domain/                 # Tahmid — Domain & Safety Engine
     signals/              # Signal normalization, SLI/burn/budget, impact & severity
     safety/               # Safety guard trace, recovery ladder, verification
-  intelligence/           # Evidence correlation, attribution, bounded reasoning
-  application/            # Runtime composition, IncidentCommand, lifecycle, worker
+  intelligence/
+    evidence/             # Akib — Evidence correlation, dependency graph, causal attribution
+    agent/                # Navid — Bounded agent loop, tool registry, guardrails, PIR
+  application/            # Sakib — Runtime composition, IncidentCommand, lifecycle, worker
   adapters/
-    telemetry/            # Telemetry query/replay adapters
-    reasoning/            # LLM/reasoning adapters
-    changes/              # Change-stream adapters (git, gitops, k8s_audit, feature_flag)
-    persistence/          # Event store, projections, outbox, idempotency
-    remediation/          # Remediation executors
-  api/                    # FastAPI HTTP surface
-frontend/                 # React + TypeScript + Vite operator UI
-infrastructure/stack/     # Local OTel Collector, Prometheus, Loki, Tempo, Grafana, nginx LB
+    telemetry/            # Tahmid — Fixture and live telemetry query adapters
+    changes/              # Akib — Git, GitOps, k8s audit, feature-flag change adapters
+    reasoning/            # Navid — LLM, deterministic rules, and faulty-model adapters
+    persistence/          # Sakib — Event store, projections, outbox, idempotency
+    remediation/          # Sakib — Git remediation and Saga executors
+  api/                    # Sakib — FastAPI HTTP surface
+frontend/                 # Navid — React + TypeScript + Vite operator UI
+infrastructure/stack/     # Sakib — OTel Collector, Prometheus, Loki, Tempo, Grafana, HAProxy/nginx
 fixtures/                 # Organizer-provided scenarios (A-H, corrected, advanced I-Q, variants, agentic R)
 examples/api/             # Organizer-provided API examples
 starter/                  # Organizer-provided fixture loader and config templates
@@ -43,12 +45,12 @@ docs/
 
 ## Branching Model
 
-- `main`: Stable promoted checkpoints only.
-- `playground`: Integration branch where tested feature work is merged.
-- `feat/signals-domain` (Navid)
-- `feat/evidence-agent` (Akib)
-- `feat/platform-recovery` (Sakib)
-- `feat/operator-ui` (Tahmid)
+- `main`: Stable, demonstrable checkpoints only.
+- `playground`: Shared integration branch where tested feature work is merged.
+- `feat/signals-domain` — Tahmid (Domain & Safety Engine)
+- `feat/evidence-engine` — Akib (Evidence & Causal Intelligence)
+- `feat/platform-recovery` — Sakib (Backend & Infrastructure)
+- `feat/agent-frontend` — Navid (Agentic AI & Frontend)
 
 ## Quick Verification (Skeleton)
 

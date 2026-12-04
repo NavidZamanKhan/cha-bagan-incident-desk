@@ -2,12 +2,12 @@
 
 **Team:** Insomniacs
 
-| Member | Branch | Owned Scope |
-|---|---|---|
-| Navid | `feat/signals-domain` | `backend/domain/signals/`, `backend/domain/safety/`, `backend/adapters/telemetry/`, corresponding tests & ADRs |
-| Akib | `feat/evidence-agent` | `backend/intelligence/`, `backend/adapters/reasoning/`, `backend/adapters/changes/`, corresponding tests & ADRs |
-| Sakib | `feat/platform-recovery` | `backend/application/`, `backend/api/`, `backend/adapters/persistence/`, `backend/adapters/remediation/`, `infrastructure/`, architecture tests & ADRs |
-| Tahmid | `feat/operator-ui` | `frontend/`, UI tests, demo & acceptance coordination |
+| Member | Responsibility | Branch | Owned Scope |
+|---|---|---|---|
+| Tahmid | Domain & Safety Engine | `feat/signals-domain` | `backend/domain/` (`signals/`, `safety/`), `backend/adapters/telemetry/`, corresponding tests & ADRs |
+| Akib | Evidence & Causal Intelligence | `feat/evidence-engine` | `backend/intelligence/evidence/`, `backend/adapters/changes/`, corresponding tests & ADRs |
+| Sakib | Backend & Infrastructure | `feat/platform-recovery` | `backend/application/`, `backend/api/`, `backend/adapters/persistence/`, `backend/adapters/remediation/`, `infrastructure/`, architecture tests & ADRs |
+| Navid | Agentic AI & Frontend | `feat/agent-frontend` | `backend/intelligence/agent/`, `backend/adapters/reasoning/`, `frontend/`, agent/UI tests & ADRs |
 
 ## Branching Workflow
 
