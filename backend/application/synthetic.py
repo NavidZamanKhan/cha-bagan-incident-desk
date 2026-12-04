@@ -55,6 +55,7 @@ from backend.contracts import (
     TimeWindow,
     canonical_payload_digest,
 )
+from backend.domain.safety import plan_recovery
 from backend.domain.signals.evaluation import evaluate_sli
 from backend.domain.signals.impact import measure_impact
 from backend.intelligence.evidence.correlator import correlate
@@ -279,7 +280,7 @@ class SyntheticIncidentService:
         )
         run_components = (
             replace(components, queries=queries)
-            if components is not None and (components.attribute is not None or components.plan_recovery is not None)
+            if components is not None and components.attribute is not None
             else PipelineComponents(
                 queries=queries,
                 mode="integrated",
@@ -287,6 +288,7 @@ class SyntheticIncidentService:
                 evaluate_sli=evaluate_sli,
                 correlate=correlate,
                 measure_impact=measure_impact,
+                plan_recovery=plan_recovery,
             )
         )
 

@@ -294,6 +294,7 @@ def test_g1_full_generated_incident_lifecycle_with_attribute_and_plan_recovery_s
         RecoveryPlan,
         canonical_payload_digest,
     )
+    from backend.domain.safety import plan_recovery
     from backend.domain.signals.evaluation import evaluate_sli
     from backend.domain.signals.impact import measure_impact
     from backend.intelligence.evidence.correlator import correlate
@@ -344,45 +345,6 @@ def test_g1_full_generated_incident_lifecycle_with_attribute_and_plan_recovery_s
             reason="Correlated change and overflow metrics.",
         )
 
-    def seam_plan_recovery(
-        attribution: Attribution,
-        impact: Any,
-        policy: dict[str, Any],
-        snapshot: Any,
-    ) -> RecoveryPlan:
-        ev_refs = tuple(attribution.findings[0].evidence_refs)
-        args = {
-            "target": snapshot.target,
-            "target_revision": snapshot.target_revision,
-            "revert_to": attribution.findings[0].previous,
-        }
-        digest = canonical_payload_digest(args)
-        action = PlannedAction(
-            id="act-revert-1",
-            ladder_level=RecoveryLadder.ROLL_BACK,
-            operation=ActionOperation.OPEN_REVERT_PR,
-            target=snapshot.target,
-            args=args,
-            idempotency_class=IdempotencyClass.NON_IDEMPOTENT,
-            reversible=True,
-            undo_description="Revert the revert PR.",
-            radius="service",
-            expected_effect="Restore previous connection pool setting.",
-            precondition="Human approval required.",
-            requires_approval=True,
-            evidence_refs=ev_refs,
-            digest=digest,
-        )
-        return RecoveryPlan(
-            plan_id="plan-1",
-            version=1,
-            incident_id=snapshot.incident_id,
-            actions=(action,),
-            proposer="seam-planner",
-            policy_version="contract-v0.1",
-            approval_state=ApprovalState.PENDING,
-        )
-
     def seam_correlate(anomaly: Any, queries: Any, context: Any) -> Any:
         real_bundle = correlate(anomaly, queries, context)
         assert len(real_bundle.evidence) >= 4
@@ -402,7 +364,7 @@ def test_g1_full_generated_incident_lifecycle_with_attribute_and_plan_recovery_s
             correlate=seam_correlate,
             measure_impact=measure_impact,
             attribute=seam_attribute,
-            plan_recovery=seam_plan_recovery,
+            plan_recovery=plan_recovery,
         )
     }
 
@@ -432,7 +394,13 @@ def test_g1_full_generated_incident_lifecycle_with_attribute_and_plan_recovery_s
 
     props = client.get(f"/api/v1/incidents/{inc_id}/proposals").json()["items"]
     plan_prop = next(p for p in props if p["event_type"] == "plan_proposed")
+    assert plan_prop["payload"]["provisional_proposal"] is True
+    assert plan_prop["payload"]["human_approved"] is False
+    assert plan_prop["payload"]["external_execution"] is False
+    assert plan_prop["payload"]["plan"]["proposer"] == "domain:recovery-planner"
+    assert plan_prop["payload"]["plan"]["approval_state"] == "pending"
     action = plan_prop["payload"]["actions"][0]
+    assert action["guards"] is not None
     ver = client.get(f"/api/v1/incidents/{inc_id}").json()["version"]
 
     ks = client.get("/api/v1/controls/kill-switch").json()
@@ -453,7 +421,7 @@ def test_g1_full_generated_incident_lifecycle_with_attribute_and_plan_recovery_s
         f"/api/v1/incidents/{inc_id}/actions",
         headers={**lead_headers, "If-Match": str(ver), "Idempotency-Key": "act-1"},
         json={
-            "plan_id": "plan-1",
+            "plan_id": plan_prop["payload"]["plan_id"],
             "plan_version": 1,
             "action_id": action["id"],
             "target": action["target"],

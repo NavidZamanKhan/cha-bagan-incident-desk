@@ -241,10 +241,9 @@ Actual response highlights captured against `signals_real` on `240e11a`:
 
 ## 5. Team Integration & Remaining Blockers
 
-### A. `plan_recovery` Audit (Owner: **Tahmid**)
-- **Contract Owner:** Tahmid (`docs/contracts/CHA-BAGAN_Contract_v0.1.md:40`: `attribution + impact + policy + safety snapshot -> Plan`).
-- **Repository Status:** Protocol `PlanRecoveryFn` is defined in `backend/intelligence/agent/ports.py:41` and already wired in Sakib's `PipelineOrchestrator` (`backend/application/pipeline.py:59, 426, 435`). However, **0 production `def plan_recovery` implementations exist** across `origin/playground`, `origin/feat/signals-domain`, `origin/feat/platform-recovery`, and `origin/feat/evidence-engine`.
-- **Integration Requirement:** Tahmid implements `plan_recovery(attribution, impact, policy, safety_snapshot)` returning a typed `Plan` and binds it into `RunComponents.plan_recovery` (without bypassing `remediation_enabled=False` or `MemoryAuthorization` / approval binding).
+### A. Canonical `plan_recovery` (Implemented & Bound)
+- **Implementation:** Pure-domain `plan_recovery(attribution, impact, policy, snapshot, candidate_actions=())` implemented in `backend/domain/safety/planner.py`, exported from `backend.domain.safety`, and bound into `signals_real` (`backend/api/app.py`) and `SyntheticIncidentService` (`backend/application/synthetic.py`).
+- **Safety & Grounding:** Requires `AttributionDecision.CONFIRMED`, non-`UNATTRIBUTED` `ImpactAssessment`, valid `SafetySnapshot`, and strictly grounded evidence references; evaluates every action against `SAFETY_CHAIN` (`evaluate_guards`), dropping structurally unsafe/irreversible/controller-conflicting/budget-exhausted actions and emitting `ESCALATE`/`REQUEST_REVIEW` actions with `ApprovalState.PENDING`.
 
 ### B. `attribute` Integration (Owner: **Akib** & **Sakib**)
 - **Current Stop Point:** `signals_real` cleanly completes `collect -> observe -> correlate -> impact` and stops at `attribute` with `ATTRIBUTOR_UNAVAILABLE`.

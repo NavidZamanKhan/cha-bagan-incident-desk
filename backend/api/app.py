@@ -121,7 +121,7 @@ from backend.contracts import (
     VerifyRecoveryFn,
     canonical_payload_digest,
 )
-from backend.domain.safety import evaluate_guards
+from backend.domain.safety import evaluate_guards, plan_recovery
 from backend.domain.signals.impact import measure_impact
 from backend.intelligence.agent.brief import build_incident_brief
 from backend.intelligence.agent.pir import format_pir_markdown
@@ -535,6 +535,7 @@ def create_app(
             evaluate_sli=signals_sli[1],
             correlate=correlate,
             measure_impact=measure_impact,
+            plan_recovery=plan_recovery,
         )
     profiles = pipeline_profiles or default_profiles
     selected_profile = os.getenv("CHA_BAGAN_PIPELINE_PROFILE", "contract_double")
@@ -719,8 +720,33 @@ def create_app(
             rows = tuple(dict(zip(block["columns"], row, strict=True))
                          for row in block["rows"])
         orchestrator = PipelineOrchestrator(store, components, slo_policy=slo_policy, learning=learning)
+        run_snapshot: SafetySnapshot | None = None
+        if components.plan_recovery is not None:
+            revs = fixture.get("config_revisions") or ()
+            rev = revs[0] if revs and isinstance(revs[0], dict) else None
+            ev_tuple = store.read(incident_id)
+            if rev is not None and ev_tuple:
+                cmd = CommandRequest(
+                    command_type="open_revert_pr",
+                    incident_id=incident_id,
+                    run_id=persisted.id,
+                    payload={
+                        "target": rev.get("object_name") or rev.get("target"),
+                        "target_revision": rev.get("commit_sha") or rev.get("revision"),
+                        "evidence_refs": list(ev_tuple[0].evidence_refs[:1]),
+                    },
+                )
+                run_snapshot = build_safety_snapshot(
+                    cmd,
+                    Actor(subject="pipeline", role=ActorRole.SYSTEM),
+                    persisted,
+                    ev_tuple,
+                    fixture,
+                    app.state.auth_ledger.get_autonomy_level(incident_id),
+                    app.state.auth_ledger.get_kill_state(),
+                )
         progress = orchestrator.run(
-            persisted, incident_id, source_rows=rows,
+            persisted, incident_id, source_rows=rows, safety_snapshot=run_snapshot,
         )
         if orchestrator.last_sli is not None:
             intake_events = store.read(incident_id)
