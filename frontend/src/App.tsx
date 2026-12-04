@@ -21,7 +21,7 @@ import {
   LoadingState,
 } from "./components/StatusStates.tsx";
 import { CommandDeskPage } from "./features/command-desk/CommandDeskPage.tsx";
-import { ScenariosPage } from "./pages/ScenariosPage.tsx";
+import { RunScenarioPage } from "./features/scenarios/RunScenarioPage.tsx";
 import { normalizeApiError } from "./state/deskStore.ts";
 
 const PlatformHealthPage = lazy(async () => ({ default: (await import("./pages/PlatformHealthPage.tsx")).PlatformHealthPage }));
@@ -192,7 +192,7 @@ export default function App() {
           void loadBootstrapState();
         }}
       />
-      {activeSection !== "desk" && activeSection !== "architecture" ? (
+      {activeSection === "review" || activeSection === "platform" ? (
         <div className="mx-auto mb-6 max-w-[1220px]">
           <h1 className="text-3xl font-extrabold tracking-tight">{meta.title}</h1>
           <p className="mt-2 text-base text-muted-foreground">{meta.subtitle}</p>
@@ -236,7 +236,7 @@ export default function App() {
       ) : null}
 
       {activeSection === "scenarios" ? (
-        <ScenariosPage
+        <RunScenarioPage
           key={dataMode}
           client={client}
           mode={dataMode}
