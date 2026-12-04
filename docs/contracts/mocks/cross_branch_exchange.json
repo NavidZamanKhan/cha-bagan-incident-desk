@@ -1,0 +1,37 @@
+{
+  "run_id": "run-demo",
+  "sli": {
+    "id": "sl-1",
+    "bad": 4260,
+    "total": 30000,
+    "objective": 0.999,
+    "method": "occurrences",
+    "burn_5m": 142,
+    "burn_1h": null,
+    "quality": "partial"
+  },
+  "bundle": {
+    "id": "eb-1",
+    "metric": "m-1",
+    "log": "l-1",
+    "span": "s-1",
+    "change": "c-1",
+    "missing": ["long_window"]
+  },
+  "proposal": {
+    "id": "prop-1",
+    "mechanism": "http1_pending_overflow",
+    "support": ["m-1", "l-1", "s-1", "c-1"],
+    "decision": "pending"
+  },
+  "receipt": {
+    "command_id": "cmd-1",
+    "status": "pending",
+    "effect_key": "key-1"
+  },
+  "verification": {
+    "cause_removed": true,
+    "symptom_resolved": false,
+    "disposition": "hold"
+  }
+}

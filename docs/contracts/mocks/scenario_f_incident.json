@@ -1,0 +1,137 @@
+{
+  "incident_id": "mock-inc-F",
+  "run_id": "mock-F",
+  "as_of": "2026-12-02T20:05:00Z",
+  "version": 6,
+  "lifecycle": "AWAITING_APPROVAL",
+  "processing": "completed",
+  "decision": "pending",
+  "severity": "SEV-1",
+  "severity_reason": "4260 user-visible failed requests out of 30000 (14.20%); held for human approval due to recent emergency change.",
+  "scope": {
+    "environment": "prod",
+    "service": "ledger-service",
+    "route": null,
+    "merchant": null,
+    "pod": null,
+    "reporter": null,
+    "cluster": "prod-sylhet-1",
+    "subset": null
+  },
+  "impact": {
+    "observed": "4260 of 30000 requests failed (14.2%)",
+    "potential": "Automated rollback blocked by human recency and emergency hold",
+    "users_failed_requests": 4260,
+    "merchant_count": null,
+    "attempts": 30000,
+    "amplification": 1.0
+  },
+  "sli_refs": ["mock-sli-F"],
+  "attribution": {
+    "id": "mock-attr-F",
+    "decision": "confirmed",
+    "ranked_candidates": {
+      "candidates": [
+        {
+          "id": "mock-cand-F-1",
+          "mechanism": "human_emergency_config_change",
+          "entity": "DestinationRule/ledger-service",
+          "field": "trafficPolicy.connectionPool.tcp.maxConnections",
+          "previous": "200",
+          "current": "20",
+          "change_ref": "mock-chg-F-emg",
+          "fields": [
+            {
+              "entity": "DestinationRule/ledger-service",
+              "field": "trafficPolicy.connectionPool.tcp.maxConnections",
+              "previous": "200",
+              "current": "20",
+              "change_ref": "mock-chg-F-emg",
+              "evidence_refs": ["mock-ev-F-chg"]
+            }
+          ],
+          "score": 0.95,
+          "support": ["mock-ev-F-chg"],
+          "against": [],
+          "missing": []
+        }
+      ],
+      "ranking_version": "v1",
+      "ranking_basis": "deterministic_feature_order"
+    },
+    "findings": [
+      {
+        "entity": "DestinationRule/ledger-service",
+        "field": "trafficPolicy.connectionPool.tcp.maxConnections",
+        "previous": "200",
+        "current": "20",
+        "change_ref": "mock-chg-F-emg",
+        "evidence_refs": ["mock-ev-F-chg"]
+      }
+    ],
+    "reason": "Emergency change committed 22 minutes before 02:05 decision time.",
+    "alternative": null,
+    "reviewer": "sre-demo",
+    "correction_ref": null
+  },
+  "plans": [
+    {
+      "plan_id": "mock-plan-F",
+      "version": 1,
+      "incident_id": "mock-inc-F",
+      "actions": [
+        {
+          "id": "mock-action-F",
+          "ladder_level": "roll_back",
+          "operation": "open_revert_pr",
+          "target": "DestinationRule/ledger-service",
+          "args": { "revision": "mock-chg-F-emg" },
+          "idempotency_class": "non_idempotent",
+          "reversible": true,
+          "undo_description": "Close revert PR or re-apply emergency configuration",
+          "radius": "service:ledger-service",
+          "expected_effect": "Restore tcp.maxConnections from 20 to 200",
+          "precondition": "Named human approval required",
+          "requires_approval": true,
+          "evidence_refs": ["mock-ev-F-chg"],
+          "digest": "sha256:mock-plan-F-act-1",
+          "guards": {
+            "guards": [
+              {
+                "guard_id": "human_recency",
+                "outcome": "hold",
+                "reason_code": "RECENT_HUMAN_CHANGE",
+                "message": "Identified human committed target change 22 minutes ago",
+                "evidence_refs": ["mock-ev-F-chg"],
+                "required_role": "sre_on_call"
+              },
+              {
+                "guard_id": "emergency",
+                "outcome": "hold",
+                "reason_code": "EMERGENCY_HOLD",
+                "message": "Declared emergency change requires review",
+                "evidence_refs": ["mock-ev-F-chg"],
+                "required_role": "sre_on_call"
+              }
+            ],
+            "effective_decision": "hold"
+          }
+        }
+      ],
+      "proposer": "agent-local",
+      "policy_version": "policy-v1",
+      "approval_state": "pending"
+    }
+  ],
+  "verification": null,
+  "budget": {
+    "horizon_s": 2592000,
+    "allowance": 0.001,
+    "spent": null,
+    "remaining": null,
+    "basis": "partial"
+  },
+  "gaps": ["LONG_WINDOW_MISSING"],
+  "degraded_sources": [],
+  "allowed_actions": ["request_review"]
+}
