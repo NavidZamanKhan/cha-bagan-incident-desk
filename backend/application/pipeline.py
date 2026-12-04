@@ -332,7 +332,8 @@ class PipelineOrchestrator:
             bundle: EvidenceBundle = self.components.correlate(
                 anomaly, self.components.queries, context,
             )
-            if not isinstance(bundle, EvidenceBundle) or bundle.run_id != run.id:
+            if (not isinstance(bundle, EvidenceBundle) or bundle.run_id != run.id
+                    or any(item.run_id != run.id for item in bundle.evidence)):
                 raise ValueError("Correlator returned incompatible evidence")
         except Exception as exc:  # noqa: BLE001 - injected stage may raise any exception
             self._record(incident_id, run, "correlate", EventType.STAGE_STOPPED, "failed",
@@ -343,7 +344,17 @@ class PipelineOrchestrator:
                      "simulated" if simulated_output else "complete",
                      gaps=gaps, evidence_refs=tuple(item.id for item in bundle.evidence),
                      source="simulated" if simulated_output else "integrated",
-                     summary={"bundle_id": bundle.id, "evidence_count": len(bundle.evidence)})
+                     summary={"bundle_id": bundle.id, "evidence_count": len(bundle.evidence)},
+                     details={"evidence_provenance": [
+                         {"id": item.id, "kind": item.kind.value,
+                          "source_ref": item.source_ref, "raw_digest": item.raw_digest,
+                          "adapter": item.adapter, "quality": item.quality.value}
+                         for item in bundle.evidence
+                     ], "evidence_gaps": [
+                         {"code": item.code, "source": item.source,
+                          "retryable": item.retryable}
+                         for item in bundle.missing
+                     ]})
         evidence_refs = tuple(item.id for item in bundle.evidence)
         impact: ImpactAssessment | None = None
         impact_gap: str | None = None

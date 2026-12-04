@@ -23,6 +23,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.responses import JSONResponse, Response
 
+from backend.adapters.changes.fixture_adapter import FixtureChangeEventAdapter
 from backend.adapters.notification.local import LocalSinkNotification
 from backend.adapters.persistence._postgres import PostgresAuditStore
 from backend.adapters.persistence.authorization import (
@@ -102,6 +103,7 @@ from backend.contracts import (
     canonical_payload_digest,
 )
 from backend.domain.safety import evaluate_guards
+from backend.intelligence.evidence.correlator import correlate
 
 _ROOT = Path(__file__).resolve().parents[2] / "fixtures" / "corrected"
 _INDEX = _ROOT / "index.json"
@@ -405,6 +407,7 @@ def create_app(
             mode="integrated",
             normalize_requests=signals_sli[0],
             evaluate_sli=signals_sli[1],
+            correlate=correlate,
         )
     profiles = pipeline_profiles or default_profiles
     selected_profile = os.getenv("CHA_BAGAN_PIPELINE_PROFILE", "contract_double")
@@ -484,6 +487,15 @@ def create_app(
             service=infer_edge_service(fixture),
         )
         components = profiles[selected_profile]
+        if pipeline_profiles is None and selected_profile == "signals_real":
+            fixture_queries = build_fixture_queries(fixture, persisted.dataset_ref)
+            components = replace(
+                components,
+                queries=Queries(
+                    fixture_queries.metrics, fixture_queries.logs, fixture_queries.traces,
+                    FixtureChangeEventAdapter.from_fixture_dict(fixture),
+                ),
+            )
         rows = None
         if components.normalize_requests is not None:
             block = fixture["request_observations"]

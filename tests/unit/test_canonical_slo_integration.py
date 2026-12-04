@@ -24,7 +24,7 @@ def test_canonical_replay_populations_and_unknown_windows(
         )
         assert response.status_code == 202, response.text
         body = response.json()
-        assert body["pipeline"]["termination_reason"] == "CORRELATOR_UNAVAILABLE"
+        assert body["pipeline"]["termination_reason"] == "ATTRIBUTOR_UNAVAILABLE"
         incident_id = body["incident_id"]
         events = client.get(f"/api/v1/history/{incident_id}").json()["items"]
         observe = next(e for e in events if e["payload"].get("stage") == "observe")
