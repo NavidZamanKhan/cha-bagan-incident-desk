@@ -163,11 +163,12 @@ class PostgresAuthorization:
         return Outcome(f"cmd-{uuid4()}", ReceiptStatus.APPLIED,
                        version=row[1]["version"], replayed=True)
 
-    def _remember(self, cur, scope: str, key: str, digest: str, version: int) -> None:
+    def _remember(self, cur, scope: str, key: str, digest: str, version: int,
+                  command_id: str | None = None) -> None:
         cur.execute("INSERT INTO platform_audit.reservations "
                     "(scope_key,idempotency_key,payload_digest,command_id,status,outcome_payload) "
                     "VALUES (%s,%s,%s,%s,'applied',%s)",
-                    (scope, key, digest, f"cmd-{uuid4()}", Jsonb({"version": version})))
+                    (scope, key, digest, command_id or f"cmd-{uuid4()}", Jsonb({"version": version})))
 
     def _append_with_id(self, cur, stream_id: str, run_id: str, actor: Actor,
                         kind: EventType, payload: dict[str, Any],
@@ -202,9 +203,19 @@ class PostgresAuthorization:
         digest = canonical_payload_digest(payload)
         with _connect() as conn, conn.cursor() as cur:
             scope_key = f"correction:{incident_id}"
-            prior = self._prior(cur, scope_key, idempotency_key, digest)
+            cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+                        (f"{len(scope_key)}:{scope_key}:{idempotency_key}",))
+            cur.execute("SELECT payload_digest, command_id, outcome_payload "
+                        "FROM platform_audit.reservations "
+                        "WHERE scope_key = %s AND idempotency_key = %s",
+                        (scope_key, idempotency_key))
+            prior = cur.fetchone()
             if prior is not None:
-                return prior
+                if prior[0] != digest:
+                    return Outcome(prior[1], ReceiptStatus.REFUSED,
+                                   error="IDEMPOTENCY_CONFLICT", replayed=True)
+                return Outcome(prior[1], ReceiptStatus.APPLIED,
+                               version=prior[2]["version"], replayed=True)
             cur.execute("SELECT version FROM platform_audit.streams WHERE stream_id = %s FOR UPDATE",
                         (incident_id,))
             row = cur.fetchone()
@@ -216,6 +227,7 @@ class PostgresAuthorization:
             refs = tuple(payload["evidence_refs"])
             correction = {
                 "id": f"corr-{uuid4()}", "scope": payload["scope"],
+                "proposal_ref": payload["proposal_ref"],
                 "before": payload["before"], "after": payload["after"],
                 "evidence_refs": list(refs), "reviewer": actor.subject,
                 "rationale": payload["rationale"].strip(),
@@ -228,8 +240,9 @@ class PostgresAuthorization:
                 cur, incident_id, run_id, actor, EventType.ATTRIBUTION_CORRECTED,
                 correction, refs,
             )
-            self._remember(cur, scope_key, idempotency_key, digest, version)
-            return Outcome(f"cmd-{uuid4()}", ReceiptStatus.APPLIED, version=version)
+            command_id = f"cmd-{uuid4()}"
+            self._remember(cur, scope_key, idempotency_key, digest, version, command_id)
+            return Outcome(command_id, ReceiptStatus.APPLIED, version=version)
 
     def kill(self, actor: Actor, enabled: bool, expected_version: int,
              idempotency_key: str = "", rationale: str = "") -> Outcome:

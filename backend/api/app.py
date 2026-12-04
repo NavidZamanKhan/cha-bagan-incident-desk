@@ -57,6 +57,7 @@ from backend.application.agent_bridge import (
 )
 from backend.application.alerts import AlertPolicy, PlatformAlertService
 from backend.application.commands import PlatformIncidentCommand
+from backend.application.corrections import correction_from_event
 from backend.application.intake import (
     ReplayIntake,
     infer_edge_service,
@@ -146,11 +147,12 @@ class DecisionRequest(BaseModel):
 
 class CorrectionRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    before: dict = Field(min_length=1)
+    proposal_ref: str = Field(min_length=1)
     after: dict = Field(min_length=1)
     evidence_refs: list[str] = Field(min_length=1)
     rationale: str = Field(min_length=1)
-    feature_signature: str = Field(min_length=1)
+    before: dict | None = None
+    feature_signature: str | None = None
     supersedes: str | None = None
 
 
@@ -358,6 +360,7 @@ def create_app(
         action_provider=planned_action_from_command,
         authoritative_guard=True,
         max_actions_per_hour=3,
+        may_access_scope=(identities.may_access if identities else None),
     )
     app.state.agent_service = AgentInvestigationService(
         app.state.command_service,
@@ -556,19 +559,25 @@ def create_app(
                 "store_mode": app.state.store_mode}
 
     @app.get("/api/v1/incidents")
-    def incidents(store: Store):
-        return {"items": [jsonable_encoder(store.load_projection(event.stream_id))
+    def incidents(request: Request, store: Store):
+        return {"items": [jsonable_encoder(visible_view(store.load_projection(event.stream_id), request))
                           for event in store.list_intake_events()], "next_cursor": None}
 
     @app.get("/api/v1/incidents/{incident_id}")
-    def incident(incident_id: str, store: Store):
+    def incident(incident_id: str, request: Request, store: Store):
         view = store.load_projection(incident_id)
         if view is None:
             raise HTTPException(404, "Incident not found")
-        return jsonable_encoder(view)
+        return jsonable_encoder(visible_view(view, request))
 
     @app.get("/api/v1/history/{entity_id}")
-    def history(entity_id: str, store: Store):
+    def history(entity_id: str, request: Request, store: Store):
+        actor = trusted_actor(request)
+        view = store.load_projection(entity_id)
+        if view is not None:
+            require_scope(actor, view.scope)
+        elif actor.role not in (ActorRole.SRE_ON_CALL, ActorRole.SRE_LEAD):
+            raise HTTPException(403, "Incident-scoped read required")
         events = store.read(entity_id)
         if not events:
             raise HTTPException(404, "History not found")
@@ -672,6 +681,21 @@ def create_app(
                                       "detail": "No verified server-side identity was supplied"})
         return actor
 
+    def require_scope(actor: Actor, scope: Scope) -> None:
+        allowed = (identities.may_access(actor, scope) if identities else
+                   actor.role in (ActorRole.SRE_ON_CALL, ActorRole.SRE_LEAD))
+        if not allowed:
+            raise HTTPException(403, "Actor is not authorized for this incident scope")
+
+    def visible_view(view, request: Request):
+        if view is None or view.attribution is None or view.attribution.correction_ref is None:
+            return view
+        try:
+            require_scope(trusted_actor(request), view.scope)
+        except HTTPException:
+            return replace(view, attribution=None)
+        return view
+
     @app.post(
         "/api/v1/session",
         dependencies=[Depends(HTTPBearer(auto_error=False))],
@@ -712,17 +736,28 @@ def create_app(
             command, actor, if_match, idempotency_key or ""))
 
     @app.get("/api/v1/incidents/{incident_id}/corrections")
-    def corrections(incident_id: str, store: Store):
+    def corrections(incident_id: str, request: Request, store: Store):
+        actor = trusted_actor(request)
+        view = store.load_projection(incident_id)
+        if view is None:
+            raise HTTPException(404, "Incident not found")
+        require_scope(actor, view.scope)
         events = store.read(incident_id)
         if not events:
             raise HTTPException(404, "Incident not found")
-        items = [
-            {"event_id": event.event_id, "run_id": event.run_id,
-             "recorded_at": event.recorded_at, "actor": jsonable_encoder(event.actor),
-             "correction": event.payload, "evidence_refs": event.evidence_refs}
-            for event in events if event.event_type is EventType.ATTRIBUTION_CORRECTED
-            and "before" in event.payload and "after" in event.payload
-        ]
+        items = []
+        for event in events:
+            if event.event_type is not EventType.ATTRIBUTION_CORRECTED:
+                continue
+            try:
+                correction = correction_from_event(event)
+            except (TypeError, ValueError):
+                continue
+            items.append({"event_id": event.event_id, "run_id": event.run_id,
+                          "recorded_at": event.recorded_at, "actor": jsonable_encoder(event.actor),
+                          "proposal_ref": event.payload["proposal_ref"],
+                          "correction": jsonable_encoder(correction),
+                          "evidence_refs": event.evidence_refs})
         return {"items": jsonable_encoder(items), "next_cursor": None}
 
     @app.post("/api/v1/incidents/{incident_id}/control")

@@ -4,6 +4,13 @@ import pytest
 from fastapi.testclient import TestClient
 
 from backend.api.app import create_app
+from backend.contracts import Actor, ActorRole
+
+
+def _readable_app():
+    lead = Actor("slo-history-lead", ActorRole.SRE_LEAD)
+    return create_app(actor_provider=lambda _request: lead,
+                      trusted_subjects=frozenset({lead.subject}))
 
 
 @pytest.mark.parametrize(
@@ -17,7 +24,7 @@ def test_canonical_replay_populations_and_unknown_windows(
     monkeypatch.setenv("CHA_BAGAN_STORE_BACKEND", "memory")
     monkeypatch.setenv("CHA_BAGAN_PIPELINE_PROFILE", "signals_real")
     monkeypatch.delenv("CHA_BAGAN_SLO_CONFIG_PATH", raising=False)
-    with TestClient(create_app()) as client:
+    with TestClient(_readable_app()) as client:
         response = client.post(
             "/api/v1/runs",
             json={"dataset_ref": f"corrected/scenario-{scenario}.compact.json"},
@@ -50,7 +57,7 @@ def test_slo_yaml_reaches_domain_evaluator_and_run_version(monkeypatch, tmp_path
     monkeypatch.setenv("CHA_BAGAN_STORE_BACKEND", "memory")
     monkeypatch.setenv("CHA_BAGAN_PIPELINE_PROFILE", "signals_real")
     monkeypatch.setenv("CHA_BAGAN_SLO_CONFIG_PATH", str(path))
-    with TestClient(create_app()) as client:
+    with TestClient(_readable_app()) as client:
         response = client.post(
             "/api/v1/runs", json={"dataset_ref": "corrected/scenario-A.compact.json"},
         )

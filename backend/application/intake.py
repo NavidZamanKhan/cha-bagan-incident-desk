@@ -7,6 +7,7 @@ from typing import Any
 from uuid import uuid4
 
 from backend.adapters.telemetry.runtime import current_correlation_id, current_trace_id
+from backend.application.corrections import attribution_from_correction, correction_from_event
 from backend.contracts import (
     Actor,
     ActorRole,
@@ -76,6 +77,7 @@ def project_incident(events: tuple[EventEnvelope, ...]) -> IncidentView:
     severity = Severity.UNATTRIBUTED
     impact = None
     severity_reason = None
+    attribution = None
     for event in events[1:]:
         if event.event_type is EventType.SEVERITY_CHANGED and not event.payload.get("simulated"):
             severity = Severity(event.payload["severity"])
@@ -127,6 +129,12 @@ def project_incident(events: tuple[EventEnvelope, ...]) -> IncidentView:
             decision = HumanDecisionState.EDITED
         elif event.event_type is EventType.ATTRIBUTION_CORRECTED:
             decision = HumanDecisionState.TAKEN_OVER
+            if "after" in event.payload:
+                try:
+                    attribution = attribution_from_correction(correction_from_event(event))
+                except (TypeError, ValueError):
+                    # Preserve legacy decision events without asserting a validated attribution.
+                    pass
     gaps = (
         ("INVESTIGATION_ENGINE_PENDING",)
         if sli_integrated
@@ -151,6 +159,7 @@ def project_incident(events: tuple[EventEnvelope, ...]) -> IncidentView:
         scope=Scope(environment="fixture-replay", service=first.payload.get("service")),
         impact=impact,
         sli_refs=sli_refs,
+        attribution=attribution,
         verification=verification,
         budget=budget,
         gaps=gaps,

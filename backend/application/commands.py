@@ -5,6 +5,7 @@ from dataclasses import asdict
 from uuid import uuid4
 
 from backend.adapters.persistence.authorization import MemoryAuthorization, PostgresAuthorization
+from backend.application.corrections import corrected_fields, proposal_before, signature
 from backend.contracts import (
     Actor,
     ActorRole,
@@ -21,6 +22,7 @@ from backend.contracts import (
     PlannedAction,
     ReceiptStatus,
     SafetySnapshot,
+    Scope,
 )
 
 _HUMAN = {ActorRole.SRE_ON_CALL, ActorRole.SRE_LEAD, ActorRole.MESH_OWNER,
@@ -45,6 +47,7 @@ class PlatformIncidentCommand:
         action_provider: Callable[[CommandRequest], PlannedAction | None] | None = None,
         authoritative_guard: bool = False,
         max_actions_per_hour: int = 0,
+        may_access_scope: Callable[[Actor, Scope], bool] | None = None,
     ) -> None:
         self.store = store
         self.ledger = ledger
@@ -54,6 +57,7 @@ class PlatformIncidentCommand:
         self.action_provider = action_provider
         self.authoritative_guard = authoritative_guard
         self.max_actions_per_hour = max_actions_per_hour
+        self.may_access_scope = may_access_scope or (lambda actor, _scope: actor.role in _SRE)
 
     def incident(self, incident_id: str) -> IncidentView | None:
         return self.store.load_projection(incident_id)
@@ -86,28 +90,45 @@ class PlatformIncidentCommand:
             view = self.store.load_projection(command.incident_id or "")
             if view is None:
                 return Outcome(f"cmd-{uuid4()}", ReceiptStatus.REFUSED, error="UNKNOWN_ENTITY")
+            if not self.may_access_scope(actor, view.scope):
+                return Outcome(f"cmd-{uuid4()}", ReceiptStatus.REFUSED, error="FORBIDDEN")
             payload = command.payload
             refs = tuple(payload.get("evidence_refs") or ())
-            known_refs = {ref for event in self.store.read(view.incident_id)
-                          for ref in event.evidence_refs}
-            prior_ids = {event.payload.get("id") for event in self.store.read(view.incident_id)
+            events = self.store.read(view.incident_id)
+            proposal = next((event for event in events
+                             if event.event_id == payload.get("proposal_ref")), None)
+            before = proposal_before(proposal, view.run_id) if proposal else None
+            after = corrected_fields(payload.get("after"))
+            linked = {item.get("id") for event in events
+                      if event.event_type is EventType.EVIDENCE_LINKED
+                      and event.run_id == view.run_id
+                      and event.payload.get("source") == "integrated"
+                      and not event.payload.get("simulated")
+                      for item in event.payload.get("evidence_provenance", ())
+                      if isinstance(item, dict) and item.get("quality") == "measured"
+                      and item.get("raw_digest") and item.get("id") in event.evidence_refs}
+            proposal_refs = set(proposal.payload.get("evidence_refs") or ()) if proposal else set()
+            prior_ids = {event.payload.get("id") for event in events
                          if event.event_type is EventType.ATTRIBUTION_CORRECTED}
-            if (not isinstance(payload.get("before"), dict)
-                    or not isinstance(payload.get("after"), dict)
-                    or not payload["before"] or not payload["after"]
+            if (before is None or after is None
+                    or (payload.get("before") is not None and payload["before"] != before)
+                    or (payload.get("feature_signature") is not None
+                        and payload["feature_signature"] != signature(view.scope, after))
                     or not isinstance(payload.get("rationale"), str)
                     or not payload["rationale"].strip()
-                    or not isinstance(payload.get("feature_signature"), str)
-                    or not payload["feature_signature"].strip()
                     or not refs or len(refs) != len(set(refs))
-                    or not set(refs) <= known_refs
+                    or not set(refs) <= linked & proposal_refs
                     or (payload.get("supersedes") is not None
                         and payload["supersedes"] not in prior_ids)):
                 return Outcome(f"cmd-{uuid4()}", ReceiptStatus.REFUSED,
                                error="INVALID_FIELD", detail="Correction evidence or fields invalid")
             trusted = CommandRequest(
                 command.command_type, view.incident_id, view.run_id,
-                payload={**payload, "evidence_refs": refs, "scope": asdict(view.scope)},
+                payload={"proposal_ref": proposal.event_id, "before": before,
+                         "after": after, "rationale": payload["rationale"],
+                         "feature_signature": signature(view.scope, after),
+                         "supersedes": payload.get("supersedes"),
+                         "evidence_refs": refs, "scope": asdict(view.scope)},
             )
             return self.ledger.record_correction(trusted, actor, expected_version, idempotency_key)
         if kind == "kill":
