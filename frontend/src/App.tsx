@@ -9,13 +9,14 @@ import {
   type PlatformHealth,
 } from "./api/index.ts";
 import { AutonomyControls } from "./components/AutonomyControls.tsx";
-import { Layout, type NavSection } from "./components/Layout.tsx";
+import type { NavSection } from "./components/Layout.tsx";
+import { AppShell } from "./features/shell/AppShell.tsx";
 import {
   DegradedBadge,
   ErrorBanner,
   LoadingState,
 } from "./components/StatusStates.tsx";
-import { IncidentDeskPage } from "./pages/IncidentDeskPage.tsx";
+import { CommandDeskPage } from "./features/command-desk/CommandDeskPage.tsx";
 import { ScenariosPage } from "./pages/ScenariosPage.tsx";
 import { normalizeApiError } from "./state/deskStore.ts";
 
@@ -153,51 +154,21 @@ export default function App() {
   const meta = SECTION_META[activeSection];
   const isMock = dataMode === "mock";
   return (
-    <Layout
+    <AppShell
       activeSection={activeSection}
       onSelectSection={setActiveSection}
-      actorLabel={isMock ? "Mock operator" : "Backend authorization"}
-      dataModeLabel={isMock ? "MOCK MODE" : "LIVE API"}
-      killSwitchEnabled={killSwitch?.kill_enabled ?? null}
+      mode={dataMode}
+      onModeChange={handleModeSwitch}
+      killSwitch={killSwitch}
       onManageKillSwitch={handleManageKillSwitch}
-      killSwitchBanner={
-        killSwitch?.kill_enabled ? (
-          <>
-            <span>
-              <strong>Global kill switch active (L0).</strong> Read-only investigation is available.
-            </span>
-            <button type="button" className="btn-secondary" onClick={handleManageKillSwitch}>
-              View Kill Switch Controls
-            </button>
-          </>
-        ) : undefined
-      }
+      actorLabel={isMock ? "Mock operator (no sign-in)" : "Backend authorization"}
     >
-      <div className="page-header">
-        <div>
-          <h1 className="page-title">{meta.title}</h1>
-          <p className="page-subtitle">{meta.subtitle}</p>
+      {activeSection !== "desk" ? (
+        <div className="mx-auto mb-6 max-w-[1220px]">
+          <h1 className="text-3xl font-extrabold tracking-tight">{meta.title}</h1>
+          <p className="mt-2 text-base text-muted-foreground">{meta.subtitle}</p>
         </div>
-
-        <div className="topbar-meta" role="group" aria-label="Data source mode">
-          <button
-            type="button"
-            className="btn-secondary"
-            aria-pressed={isMock}
-            onClick={() => handleModeSwitch("mock")}
-          >
-            Mock Fixtures
-          </button>
-          <button
-            type="button"
-            className="btn-secondary"
-            aria-pressed={!isMock}
-            onClick={() => handleModeSwitch("live")}
-          >
-            Live API
-          </button>
-        </div>
-      </div>
+      ) : null}
 
       {!isMock && health && !health.durable_store ? (
         <DegradedBadge
@@ -216,7 +187,7 @@ export default function App() {
       ) : null}
 
       {activeSection === "desk" ? (
-        <IncidentDeskPage
+        <CommandDeskPage
           key={dataMode}
           client={client}
           mode={dataMode}
@@ -282,6 +253,6 @@ export default function App() {
           </Suspense>
         </div>
       ) : null}
-    </Layout>
+    </AppShell>
   );
 }
