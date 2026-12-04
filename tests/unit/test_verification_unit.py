@@ -11,6 +11,7 @@ from backend.adapters.persistence.memory import MemoryAuditStore
 from backend.api.app import create_app
 from backend.application.commands import PlatformIncidentCommand
 from backend.application.intake import project_incident
+from backend.application import verification as verification_module
 from backend.application.verification import HoldPolicy, RecoveryVerificationService
 from backend.contracts import (
     Actor,

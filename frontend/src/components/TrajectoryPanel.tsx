@@ -61,7 +61,7 @@ function formatBudgetSummary(budgetUsed: Record<string, unknown>): string {
     .join(" · ");
 }
 
-function GuardTraceDetails({ guardTrace }: { guardTrace: GuardTrace }) {
+function GuardTraceDetails({ guardTrace, onInspect }: { guardTrace: GuardTrace; onInspect: (ref: string) => void }) {
   const defaultOpen = guardTrace.effective_decision !== "pass";
 
   return (
@@ -97,9 +97,9 @@ function GuardTraceDetails({ guardTrace }: { guardTrace: GuardTrace }) {
                   Evidence refs:{" "}
                   {entry.evidence_refs.length > 0 ? (
                     entry.evidence_refs.map((ref, refIdx) => (
-                      <code key={`${ref}-${refIdx}`} className="f6-ref-chip mono">
+                      <button key={`${ref}-${refIdx}`} type="button" className="f6-ref-chip mono f9-clickable-ref" onClick={() => onInspect(ref)}>
                         {ref}
-                      </code>
+                      </button>
                     ))
                   ) : (
                     <span className="f6-muted-inline">None</span>
@@ -114,7 +114,7 @@ function GuardTraceDetails({ guardTrace }: { guardTrace: GuardTrace }) {
   );
 }
 
-function TrajectoryStepCard({ step }: { step: TrajectoryStep }) {
+function TrajectoryStepCard({ step, onInspect }: { step: TrajectoryStep; onInspect: (ref: string) => void }) {
   const redactedArgsJson = formatRedactedArgumentsJson(step.arguments);
 
   return (
@@ -151,31 +151,36 @@ function TrajectoryStepCard({ step }: { step: TrajectoryStep }) {
         </div>
       ) : null}
 
-      <dl className="f6-step-metrics">
-        <div className="f6-step-metric">
-          <dt>Duration</dt>
-          <dd className="mono tabular-nums">{formatNullableMetric(step.duration_ms, " ms")}</dd>
-        </div>
-        <div className="f6-step-metric">
-          <dt>Input Tokens</dt>
-          <dd className="mono tabular-nums">{formatNullableMetric(step.input_tokens)}</dd>
-        </div>
-        <div className="f6-step-metric">
-          <dt>Output Tokens</dt>
-          <dd className="mono tabular-nums">{formatNullableMetric(step.output_tokens)}</dd>
-        </div>
-        <div className="f6-step-metric">
-          <dt>Result Ref</dt>
-          <dd className="mono">{formatNullableText(step.result_ref)}</dd>
-        </div>
-      </dl>
+      <details className="f6-step-details">
+        <summary className="f6-sub-label">
+          Inspect step telemetry &amp; redacted arguments ({formatNullableMetric(step.duration_ms, " ms")})
+        </summary>
+        <dl className="f6-step-metrics">
+          <div className="f6-step-metric">
+            <dt>Duration</dt>
+            <dd className="mono tabular-nums">{formatNullableMetric(step.duration_ms, " ms")}</dd>
+          </div>
+          <div className="f6-step-metric">
+            <dt>Input Tokens</dt>
+            <dd className="mono tabular-nums">{formatNullableMetric(step.input_tokens)}</dd>
+          </div>
+          <div className="f6-step-metric">
+            <dt>Output Tokens</dt>
+            <dd className="mono tabular-nums">{formatNullableMetric(step.output_tokens)}</dd>
+          </div>
+          <div className="f6-step-metric">
+            <dt>Result Ref</dt>
+            <dd className="mono">{formatNullableText(step.result_ref)}</dd>
+          </div>
+        </dl>
 
-      <div className="f6-step-args">
-        <div className="f6-sub-label">Redacted Arguments (JSON)</div>
-        <pre className="f6-json-block mono">{redactedArgsJson}</pre>
-      </div>
+        <div className="f6-step-args">
+          <div className="f6-sub-label">Redacted Arguments (JSON)</div>
+          <pre className="f6-json-block mono">{redactedArgsJson}</pre>
+        </div>
+      </details>
 
-      {step.guard_trace ? <GuardTraceDetails guardTrace={step.guard_trace} /> : null}
+      {step.guard_trace ? <GuardTraceDetails guardTrace={step.guard_trace} onInspect={onInspect} /> : null}
     </li>
   );
 }
@@ -185,7 +190,8 @@ export function TrajectoryPanel({
   mode,
   incidentId,
   onInvestigationComplete,
-}: TrajectoryPanelProps) {
+  onInspectEvidenceRef,
+}: TrajectoryPanelProps & { onInspectEvidenceRef: (ref: string) => void }) {
   const controllerRef = useRef<TrajectoryController | null>(null);
   const onCompleteRef = useRef(onInvestigationComplete);
   onCompleteRef.current = onInvestigationComplete;
@@ -240,7 +246,7 @@ export function TrajectoryPanel({
           </h3>
           <p className="section-subtitle">
             Chronological AgentLoop steps recorded by backend for{" "}
-            <code className="mono">{incidentId}</code> ({mode.toUpperCase()} mode).
+            <code className="mono">{incidentId}</code>.
           </p>
         </div>
 
@@ -365,7 +371,7 @@ export function TrajectoryPanel({
       {state.steps.length > 0 ? (
         <ol className="f6-timeline" aria-label="Agent trajectory timeline">
           {state.steps.map((step) => (
-            <TrajectoryStepCard key={step.step_id} step={step} />
+            <TrajectoryStepCard key={step.step_id} step={step} onInspect={onInspectEvidenceRef} />
           ))}
         </ol>
       ) : null}

@@ -460,6 +460,11 @@ export interface PlatformHealth {
   alerts: PlatformAlert[];
   store_mode?: string;
   worker_health?: Record<string, unknown>;
+  worker_status?: string;
+  workers_active?: number;
+  workers_stale?: number;
+  outbox_pending?: number;
+  outbox_ambiguous?: number;
 }
 
 export interface InvestigateStepSummary {

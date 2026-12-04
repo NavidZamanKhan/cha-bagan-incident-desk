@@ -1,7 +1,6 @@
 import type { ImpactPanelProps } from "../state/f456Contracts.ts";
 import { formatRatioOrUnknown } from "../state/sliViewModel.ts";
 import {
-  SeverityIndicator,
   formatNullableMetric,
   formatNullableText,
 } from "./IncidentBadges.tsx";
@@ -16,9 +15,6 @@ function renderValue(formatted: string, mono = true) {
 
 export function ImpactPanel({
   impact,
-  scope,
-  severity,
-  severityReason,
 }: ImpactPanelProps) {
   return (
     <section className="f4-panel" aria-labelledby="f4-impact-heading">
@@ -28,10 +24,9 @@ export function ImpactPanel({
             Customer &amp; Service Impact
           </h3>
           <p className="f4-panel-subtitle">
-            Backend-assessed severity, user-visible failure counters, and affected scope.
+            Observed and potential impact reported by the backend.
           </p>
         </div>
-        <SeverityIndicator severity={severity} reason={severityReason} />
       </header>
 
       {impact === null ? (
@@ -77,47 +72,6 @@ export function ImpactPanel({
         </>
       )}
 
-      <section className="f4-subcard" aria-labelledby="f4-impact-scope-heading">
-        <div className="f4-subcard-header">
-          <h4 id="f4-impact-scope-heading" className="f4-subcard-title">
-            Affected Scope Summary
-          </h4>
-        </div>
-        <dl className="f4-meta-grid">
-          <div className="f4-stat-box">
-            <dt>Environment</dt>
-            <dd>{renderValue(formatNullableText(scope.environment))}</dd>
-          </div>
-          <div className="f4-stat-box">
-            <dt>Service</dt>
-            <dd>{renderValue(formatNullableText(scope.service))}</dd>
-          </div>
-          <div className="f4-stat-box">
-            <dt>Route</dt>
-            <dd>{renderValue(formatNullableText(scope.route))}</dd>
-          </div>
-          <div className="f4-stat-box">
-            <dt>Merchant</dt>
-            <dd>{renderValue(formatNullableText(scope.merchant))}</dd>
-          </div>
-          <div className="f4-stat-box">
-            <dt>Cluster</dt>
-            <dd>{renderValue(formatNullableText(scope.cluster))}</dd>
-          </div>
-          <div className="f4-stat-box">
-            <dt>Subset</dt>
-            <dd>{renderValue(formatNullableText(scope.subset))}</dd>
-          </div>
-          <div className="f4-stat-box">
-            <dt>Pod</dt>
-            <dd>{renderValue(formatNullableText(scope.pod))}</dd>
-          </div>
-          <div className="f4-stat-box">
-            <dt>Reporter</dt>
-            <dd>{renderValue(formatNullableText(scope.reporter))}</dd>
-          </div>
-        </dl>
-      </section>
     </section>
   );
 }

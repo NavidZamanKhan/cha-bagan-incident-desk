@@ -195,6 +195,13 @@ export function SliPanel({
           </span>
         </div>
 
+        <p className="f4-empty-note">
+          Plain English: a burn rate (e.g. <span className="mono">142x</span>) means the service is
+          consuming its 30-day error budget that many times faster than sustainable.{" "}
+          <strong>Unknown (<span className="mono">null</span>)</strong> means unmeasured/missing
+          telemetry — never <span className="mono">0</span> or healthy.
+        </p>
+
         {sliSummary.tiers.length === 0 ? (
           <p className="f4-empty-note">
             No burn-rate tiers reported by backend.
@@ -204,12 +211,9 @@ export function SliPanel({
             <table className="f4-table">
               <thead>
                 <tr>
-                  <th scope="col">Tier</th>
-                  <th scope="col">Windows (Short / Long)</th>
-                  <th scope="col">Short Good / Bad / Total</th>
-                  <th scope="col">Short Burn</th>
-                  <th scope="col">Long Good / Bad / Total</th>
-                  <th scope="col">Long Burn</th>
+                  <th scope="col">Tier &amp; Windows</th>
+                  <th scope="col">Short Burn (good / bad / total)</th>
+                  <th scope="col">Long Burn (good / bad / total)</th>
                   <th scope="col">Threshold</th>
                   <th scope="col">Page Decision</th>
                   <th scope="col">Action</th>
@@ -218,34 +222,42 @@ export function SliPanel({
               <tbody>
                 {sliSummary.tiers.map((tier, index) => {
                   const decision = formatPageDecision(tier.page_decision);
+                  const shortBreach =
+                    tier.burn_short !== null && tier.burn_short >= tier.threshold;
+                  const longBreach =
+                    tier.burn_long !== null && tier.burn_long >= tier.threshold;
                   return (
                     <tr key={`${tier.tier_name}-${index}`}>
                       <td className="mono f4-cell-strong">
-                        {formatNullableText(tier.tier_name)}
-                      </td>
-                      <td className="mono tabular-nums f4-cell-nowrap">
-                        {formatWindowSeconds(tier.short_window_s)} /{" "}
-                        {formatWindowSeconds(tier.long_window_s)}
-                      </td>
-                      <td className="f4-cell-nowrap">
-                        {renderMetricCell(formatNullableMetric(tier.good_short))}
-                        <span className="f4-sep"> / </span>
-                        {renderMetricCell(formatNullableMetric(tier.bad_short))}
-                        <span className="f4-sep"> / </span>
-                        {renderMetricCell(formatNullableMetric(tier.total_short))}
+                        <div>{formatNullableText(tier.tier_name)}</div>
+                        <div className="f4-stat-sub tabular-nums">
+                          {formatWindowSeconds(tier.short_window_s)} /{" "}
+                          {formatWindowSeconds(tier.long_window_s)}
+                        </div>
                       </td>
                       <td className="f4-cell-nowrap">
-                        {renderMetricCell(formatRatioOrUnknown(tier.burn_short, "x"))}
+                        <div className={shortBreach ? "f9-burn-breach" : undefined}>
+                          {renderMetricCell(formatRatioOrUnknown(tier.burn_short, "x"))}
+                        </div>
+                        <div className="f4-stat-sub tabular-nums">
+                          {renderMetricCell(formatNullableMetric(tier.good_short))}
+                          <span className="f4-sep"> / </span>
+                          {renderMetricCell(formatNullableMetric(tier.bad_short))}
+                          <span className="f4-sep"> / </span>
+                          {renderMetricCell(formatNullableMetric(tier.total_short))}
+                        </div>
                       </td>
                       <td className="f4-cell-nowrap">
-                        {renderMetricCell(formatNullableMetric(tier.good_long))}
-                        <span className="f4-sep"> / </span>
-                        {renderMetricCell(formatNullableMetric(tier.bad_long))}
-                        <span className="f4-sep"> / </span>
-                        {renderMetricCell(formatNullableMetric(tier.total_long))}
-                      </td>
-                      <td className="f4-cell-nowrap">
-                        {renderMetricCell(formatRatioOrUnknown(tier.burn_long, "x"))}
+                        <div className={longBreach ? "f9-burn-breach" : undefined}>
+                          {renderMetricCell(formatRatioOrUnknown(tier.burn_long, "x"))}
+                        </div>
+                        <div className="f4-stat-sub tabular-nums">
+                          {renderMetricCell(formatNullableMetric(tier.good_long))}
+                          <span className="f4-sep"> / </span>
+                          {renderMetricCell(formatNullableMetric(tier.bad_long))}
+                          <span className="f4-sep"> / </span>
+                          {renderMetricCell(formatNullableMetric(tier.total_long))}
+                        </div>
                       </td>
                       <td className="f4-cell-nowrap">
                         {renderMetricCell(formatRatioOrUnknown(tier.threshold, "x"))}

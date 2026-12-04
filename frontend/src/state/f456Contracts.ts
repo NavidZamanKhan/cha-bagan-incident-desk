@@ -18,7 +18,6 @@ import type {
   PlatformHealth,
   RecoveryPlan,
   Scope,
-  Severity,
   SliEvaluation,
   TrajectoryStep,
 } from "../api/index.ts";
@@ -60,9 +59,6 @@ export interface SliPanelProps {
 
 export interface ImpactPanelProps {
   impact: ImpactSummary | null;
-  scope: Scope;
-  severity: Severity;
-  severityReason: string;
 }
 
 export interface TopologyViewProps {
@@ -130,7 +126,7 @@ export interface TrajectoryPanelProps {
 export interface AutonomyControlsProps {
   client: DeskApiClient;
   mode: DataSourceMode;
-  incident: IncidentView;
+  incident: IncidentView | null;
   killSwitch: KillSwitchState | null;
   platformHealth: PlatformHealth | null;
   onStateChanged?: () => void;

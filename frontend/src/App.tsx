@@ -1,57 +1,32 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  ApiError,
   createDeskApiClient,
   resolveDefaultApiMode,
   type DataSourceMode,
   type ErrorBody,
+  type IncidentView,
   type KillSwitchState,
   type PlatformHealth,
 } from "./api/index.ts";
+import { AutonomyControls } from "./components/AutonomyControls.tsx";
 import { Layout, type NavSection } from "./components/Layout.tsx";
 import {
   DegradedBadge,
-  EmptyState,
   ErrorBanner,
   LoadingState,
 } from "./components/StatusStates.tsx";
 import { IncidentDeskPage } from "./pages/IncidentDeskPage.tsx";
 import { ScenariosPage } from "./pages/ScenariosPage.tsx";
+import { normalizeApiError } from "./state/deskStore.ts";
 
-interface SectionMeta {
-  title: string;
-  subtitle: string;
-  emptyTitle: string;
-  emptyDescription: string;
-}
+const PlatformHealthPage = lazy(async () => ({ default: (await import("./pages/PlatformHealthPage.tsx")).PlatformHealthPage }));
+const ReviewLearningPage = lazy(async () => ({ default: (await import("./pages/ReviewLearningPage.tsx")).ReviewLearningPage }));
 
-const SECTION_META: Record<NavSection, SectionMeta> = {
-  desk: {
-    title: "Incident Command Desk",
-    subtitle: "Backend-driven incident triage, SLI burn, attribution, guardrails, and approvals.",
-    emptyTitle: "Incident Command Desk",
-    emptyDescription: "Live and mock incident queue and active overview.",
-  },
-  scenarios: {
-    title: "Scenarios & Replay",
-    subtitle: "Launch approved fixture scenarios (A–R) and monitor replay run status.",
-    emptyTitle: "Scenarios & Replay",
-    emptyDescription: "Scenario catalog and POST /api/v1/runs replay controls.",
-  },
-  review: {
-    title: "Evaluation & Post-Incident Review",
-    subtitle: "Calibration metrics, correction precedents, audit timeline, and PIR export.",
-    emptyTitle: "Evaluation and PIR views pending",
-    emptyDescription:
-      "Audit history, calibration counts, and PIR rendering will be wired in Step F8.",
-  },
-  platform: {
-    title: "Platform Health",
-    subtitle: "API readiness, telemetry freshness, worker queue, and dead-man alert state.",
-    emptyTitle: "Detailed Platform Health page pending",
-    emptyDescription:
-      "Live/mock probes are active via Step F2; full worker/alert dashboard will be wired in Step F8.",
-  },
+const SECTION_META: Record<NavSection, { title: string; subtitle: string }> = {
+  desk: { title: "Incident Command Desk", subtitle: "Triage incidents and review the next safe action." },
+  scenarios: { title: "Scenarios & Replay", subtitle: "Replay a fixture to inspect how the desk handles an incident or suppresses a page." },
+  review: { title: "Review & Learning", subtitle: "Inspect incident history, post-incident reports, and calibration." },
+  platform: { title: "Platform Health", subtitle: "Check backend readiness, worker health, and global safety controls." },
 };
 
 export default function App() {
@@ -60,10 +35,17 @@ export default function App() {
     resolveDefaultApiMode(import.meta.env.VITE_API_MODE),
   );
   const [selectedIncidentId, setSelectedIncidentId] = useState<string | null>(null);
+  const [focusIncidentId, setFocusIncidentId] = useState<string | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
   const [health, setHealth] = useState<PlatformHealth | null>(null);
   const [killSwitch, setKillSwitch] = useState<KillSwitchState | null>(null);
   const [apiError, setApiError] = useState<ErrorBody | null>(null);
+  const [knownIncidents, setKnownIncidents] = useState<readonly IncidentView[]>([]);
+  const [reviewListLoading, setReviewListLoading] = useState(false);
+  const [reviewListError, setReviewListError] = useState<ErrorBody | null>(null);
+  const [reviewRefresh, setReviewRefresh] = useState(0);
+  const [focusControls, setFocusControls] = useState(false);
+  const controlsHeadingRef = useRef<HTMLDivElement>(null);
 
   const activeRequestRef = useRef<AbortController | null>(null);
   const requestSeqRef = useRef<number>(0);
@@ -88,36 +70,17 @@ export default function App() {
     setKillSwitch(null);
     setApiError(null);
 
-    try {
-      const [platformHealth, killState] = await Promise.all([
-        client.getPlatformHealth({ signal: controller.signal }),
-        client.getKillSwitch({ signal: controller.signal }),
-      ]);
-      if (controller.signal.aborted || seq !== requestSeqRef.current) {
-        return;
-      }
-      setHealth(platformHealth);
-      setKillSwitch(killState);
-    } catch (err: unknown) {
-      if (controller.signal.aborted || seq !== requestSeqRef.current) {
-        return;
-      }
-      if (err instanceof ApiError) {
-        if (err.aborted) return;
-        // Never auto-switch from live to mock on backend failure; surface exact error cleanly.
-        setApiError(err.toErrorBody());
-      } else {
-        setApiError({
-          error: "UNEXPECTED_ERROR",
-          message: "Failed to query API client.",
-          detail: err instanceof Error ? err.message : String(err),
-        });
-      }
-    } finally {
-      if (seq === requestSeqRef.current && !controller.signal.aborted) {
-        setLoading(false);
-      }
-    }
+    const [platform, safety] = await Promise.allSettled([
+      client.getPlatformHealth({ signal: controller.signal }),
+      client.getKillSwitch({ signal: controller.signal }),
+    ]);
+    if (controller.signal.aborted || seq !== requestSeqRef.current) return;
+    if (platform.status === "fulfilled") setHealth(platform.value);
+    if (safety.status === "fulfilled") setKillSwitch(safety.value);
+    const error = safety.status === "rejected" ? safety.reason
+      : platform.status === "rejected" ? platform.reason : null;
+    if (error) setApiError(normalizeApiError(error));
+    setLoading(false);
   }, [client]);
 
   useEffect(() => {
@@ -133,6 +96,8 @@ export default function App() {
     activeRequestRef.current?.abort();
     requestSeqRef.current += 1;
     setSelectedIncidentId(null);
+    setFocusIncidentId(null);
+    setKnownIncidents([]);
     setHealth(null);
     setKillSwitch(null);
     setApiError(null);
@@ -142,6 +107,7 @@ export default function App() {
 
   const handleOpenIncident = useCallback((incidentId: string) => {
     setSelectedIncidentId(incidentId);
+    setFocusIncidentId(incidentId);
     setActiveSection("desk");
   }, []);
 
@@ -149,23 +115,61 @@ export default function App() {
     setActiveSection("scenarios");
   }, []);
 
+  const handleNavigateSection = useCallback((section: "review" | "platform") => {
+    setActiveSection(section);
+  }, []);
+
+  useEffect(() => {
+    if (activeSection !== "review") return;
+    const controller = new AbortController();
+    setReviewListLoading(true);
+    setReviewListError(null);
+    void client.listIncidents({ signal: controller.signal }).then(({ items }) => {
+      if (!controller.signal.aborted) setKnownIncidents(items);
+    }).catch((error: unknown) => {
+      if (!controller.signal.aborted) setReviewListError(normalizeApiError(error));
+    }).finally(() => {
+      if (!controller.signal.aborted) setReviewListLoading(false);
+    });
+    return () => controller.abort();
+  }, [activeSection, client, reviewRefresh]);
+
+  const handleManageKillSwitch = useCallback(() => {
+    setActiveSection("platform");
+    setFocusControls(true);
+  }, []);
+
+  useEffect(() => {
+    if (activeSection === "platform" && focusControls) {
+      controlsHeadingRef.current?.focus();
+      setFocusControls(false);
+    }
+  }, [activeSection, focusControls]);
+
+  const handleReviewSelectIncident = useCallback((incidentId: string) => {
+    setSelectedIncidentId(incidentId);
+  }, []);
+
   const meta = SECTION_META[activeSection];
   const isMock = dataMode === "mock";
-  const isPlaceholderSection = activeSection === "review" || activeSection === "platform";
-
   return (
     <Layout
       activeSection={activeSection}
       onSelectSection={setActiveSection}
-      actorLabel={isMock ? "Session: Mock Operator" : "Session: Backend Auth"}
+      actorLabel={isMock ? "Mock operator" : "Backend authorization"}
       dataModeLabel={isMock ? "MOCK MODE" : "LIVE API"}
-      autonomyLevel={killSwitch?.kill_enabled ? "L0" : health ? "L1" : "L0"}
+      killSwitchEnabled={killSwitch?.kill_enabled ?? null}
+      onManageKillSwitch={handleManageKillSwitch}
       killSwitchBanner={
         killSwitch?.kill_enabled ? (
-          <span>
-            <strong>GLOBAL KILL SWITCH ACTIVE (L0):</strong> Automated proposals and writes are
-            halted (version {killSwitch.version}).
-          </span>
+          <>
+            <span>
+              <strong>Global kill switch active (L0).</strong> Read-only investigation is available.
+            </span>
+            <button type="button" className="btn-secondary" onClick={handleManageKillSwitch}>
+              View Kill Switch Controls
+            </button>
+          </>
         ) : undefined
       }
     >
@@ -195,21 +199,14 @@ export default function App() {
         </div>
       </div>
 
-      {isMock ? (
-        <DegradedBadge
-          status="MOCK MODE"
-          reason="Serving approved contract fixtures from docs/contracts/mocks/. Live backend is not queried."
-        />
-      ) : null}
-
       {!isMock && health && !health.durable_store ? (
         <DegradedBadge
-          status="Non-Durable Backend Mode"
-          reason={`Connected to live API (${health.store_mode ?? health.telemetry_mode}); PostgreSQL durability inactive.`}
+          status="Non-durable backend"
+          reason={`Telemetry source: ${health.telemetry_mode}. Incident history is held in memory.`}
         />
       ) : null}
 
-      {!loading && apiError && isPlaceholderSection ? (
+      {!loading && apiError ? (
         <ErrorBanner
           error={apiError.error}
           message={apiError.message}
@@ -220,34 +217,70 @@ export default function App() {
 
       {activeSection === "desk" ? (
         <IncidentDeskPage
+          key={dataMode}
           client={client}
           mode={dataMode}
           selectedIncidentId={selectedIncidentId}
+          focusIncidentId={focusIncidentId}
           onSelectIncident={setSelectedIncidentId}
           onNavigateScenarios={handleNavigateScenarios}
           killSwitch={killSwitch}
           platformHealth={health}
           onControlStateChanged={() => void loadBootstrapState()}
+          onNavigateSection={handleNavigateSection}
         />
       ) : null}
 
       {activeSection === "scenarios" ? (
         <ScenariosPage
+          key={dataMode}
           client={client}
           mode={dataMode}
           onOpenIncident={handleOpenIncident}
         />
       ) : null}
 
-      {isPlaceholderSection && loading ? (
-        <LoadingState label={`Connecting to ${isMock ? "MOCK MODE" : "LIVE API"}...`} />
+      {activeSection === "review" ? (
+        <>
+          {reviewListLoading ? <LoadingState label="Loading incidents for review..." /> : null}
+          {reviewListError ? <ErrorBanner {...reviewListError} onRetry={() => setReviewRefresh((n) => n + 1)} /> : null}
+          <Suspense fallback={<LoadingState label="Opening Review & Learning..." />}>
+            <ReviewLearningPage
+              key={`${dataMode}:${selectedIncidentId ?? "default"}`}
+              client={client}
+              mode={dataMode}
+              incidents={knownIncidents}
+              selectedIncidentId={selectedIncidentId}
+              onSelectIncident={handleReviewSelectIncident}
+            />
+          </Suspense>
+        </>
       ) : null}
 
-      {isPlaceholderSection && !loading && !apiError ? (
-        <EmptyState
-          title={meta.emptyTitle}
-          description={`${meta.emptyDescription} (Mode: ${isMock ? "MOCK MODE" : "LIVE API"}, platform status: ${health?.status ?? "unknown"}).`}
-        />
+      {activeSection === "platform" ? (
+        <div className="f8-page">
+          <div ref={controlsHeadingRef} tabIndex={-1}>
+            <AutonomyControls
+              key={dataMode}
+              client={client}
+              mode={dataMode}
+              incident={null}
+              killSwitch={killSwitch}
+              platformHealth={health}
+              onStateChanged={() => void loadBootstrapState()}
+            />
+          </div>
+          <Suspense fallback={<LoadingState label="Opening Platform Health..." />}>
+            <PlatformHealthPage
+              key={`${dataMode}-${killSwitch?.version ?? "unknown"}`}
+              client={client}
+              mode={dataMode}
+              health={health}
+              killSwitch={killSwitch}
+              onRefreshBootstrap={() => void loadBootstrapState()}
+            />
+          </Suspense>
+        </div>
       ) : null}
     </Layout>
   );

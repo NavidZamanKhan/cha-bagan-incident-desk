@@ -557,6 +557,16 @@ export class MockDeskApiClient implements DeskApiClient {
     options?: RequestOptions,
   ): Promise<Outcome> {
     checkAborted(options);
+    const scopeKey = `approval:${incidentId}:${idempotencyKey}`;
+    const payloadKey = JSON.stringify([req.decision, req.plan_version, req.action_digest, req.rationale, req.expires_at]);
+    const prior = this.idempotencyLedger.get(scopeKey);
+    if (prior) {
+      if (prior.payloadKey !== payloadKey) {
+        throw new ApiError({ status: 409, code: "IDEMPOTENCY_CONFLICT", message: "Approval key already used.",
+          detail: "The request differs from the approval recorded under this key." });
+      }
+      return clone({ ...prior.outcome, replayed: true });
+    }
     const inc = this.incidents.get(incidentId);
     if (!inc) {
       throw new ApiError({
@@ -574,13 +584,24 @@ export class MockDeskApiClient implements DeskApiClient {
         detail: `Expected version ${inc.version}, received If-Match ${ifMatch}.`,
       });
     }
+    const plan = inc.plans.find((item) => item.version === req.plan_version &&
+      item.actions.some((action) => action.digest === req.action_digest));
+    if (!plan || !req.rationale?.trim()) {
+      throw new ApiError({ status: 409, code: "APPROVAL_DIGEST_MISMATCH", message: "Approval could not be recorded.",
+        detail: "Select a current plan action and enter an operator rationale." });
+    }
     inc.version += 1;
     inc.decision = req.decision === "approve" ? "confirmed" : req.decision === "reject" ? "rejected" : "edited";
-    return {
+    if (plan.actions.length === 1) {
+      plan.approval_state = req.decision === "approve" ? "approved" : req.decision === "reject" ? "rejected" : "edited";
+    }
+    const outcome: Outcome = {
       command_id: `mock-cmd-${idempotencyKey}`,
       status: "applied",
       version: inc.version,
     };
+    this.idempotencyLedger.set(scopeKey, { payloadKey, outcome });
+    return clone(outcome);
   }
 
   async transitionIncident(
@@ -662,7 +683,7 @@ export class MockDeskApiClient implements DeskApiClient {
       status: 501,
       code: "ENDPOINT_UNAVAILABLE",
       message: "Verification endpoint is not mocked.",
-      detail: "Connect live backend after Step 12 verification merge.",
+      detail: "Mock fixtures can display recorded verification. New results require a recovery action reference and post-action evidence.",
       endpointUnavailable: true,
     });
   }

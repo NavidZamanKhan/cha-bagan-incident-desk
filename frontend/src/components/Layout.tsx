@@ -11,7 +11,7 @@ export interface NavItem {
 export const NAV_ITEMS: readonly NavItem[] = [
   { id: "desk", label: "Command Desk" },
   { id: "scenarios", label: "Scenarios" },
-  { id: "review", label: "Evaluation / PIR" },
+  { id: "review", label: "Review & Learning" },
   { id: "platform", label: "Platform Health" },
 ];
 
@@ -20,7 +20,8 @@ export interface LayoutProps {
   onSelectSection: (section: NavSection) => void;
   actorLabel?: string;
   dataModeLabel?: string;
-  autonomyLevel?: string | null;
+  killSwitchEnabled: boolean | null;
+  onManageKillSwitch: () => void;
   killSwitchBanner?: ReactNode;
   children: ReactNode;
 }
@@ -30,7 +31,8 @@ export function Layout({
   onSelectSection,
   actorLabel = "Session: Not connected",
   dataModeLabel = "Mode: UI Shell",
-  autonomyLevel = "L0",
+  killSwitchEnabled,
+  onManageKillSwitch,
   killSwitchBanner,
   children,
 }: LayoutProps) {
@@ -43,7 +45,13 @@ export function Layout({
         </div>
 
         <div className="topbar-meta">
-          <StatusBadge label={autonomyLevel} category="autonomy" prefix="Autonomy" />
+          <button type="button" className="btn-secondary topbar-safety" onClick={onManageKillSwitch}>
+            <StatusBadge
+              prefix="Kill switch"
+              label={killSwitchEnabled === null ? "Unknown" : killSwitchEnabled ? "Active · L0" : "Inactive"}
+              tone={killSwitchEnabled === null ? "neutral" : killSwitchEnabled ? "critical" : "success"}
+            />
+          </button>
           <StatusBadge label={dataModeLabel} tone="info" />
           <StatusBadge label={actorLabel} tone="neutral" />
         </div>

@@ -7,35 +7,33 @@ import {
 } from "./IncidentBadges.tsx";
 
 export function IncidentCard({ incident, selected, onSelect }: IncidentCardProps) {
-  const service = formatNullableText(incident.scope?.service);
-  const route = formatNullableText(incident.scope?.route);
-  const environment = formatNullableText(incident.scope?.environment);
-  const asOf = formatNullableText(incident.as_of);
+  const service = incident.scope?.service || incident.scope?.environment || "Unknown scope";
+  const route = incident.scope?.route ?? null;
   const versionLabel = formatNullableMetric(incident.version);
+  const summaryLine =
+    incident.impact?.observed ||
+    incident.severity_reason ||
+    `Run ${formatNullableText(incident.run_id)}`;
 
   return (
     <button
       type="button"
       className={selected ? "incident-card incident-card--selected" : "incident-card"}
-      aria-pressed={selected}
+      aria-current={selected ? "true" : undefined}
       onClick={() => onSelect(incident.incident_id)}
     >
       <span className="incident-card-header">
-        <span className="mono">{incident.incident_id}</span>
+        <strong className="mono">{service}</strong>
         <SeverityIndicator severity={incident.severity} compact />
       </span>
 
       <span className="incident-card-meta">
-        <span>
-          Service: <strong className="mono">{service}</strong>
-        </span>
-        <span>
-          Route: <strong className="mono">{route}</strong>
-        </span>
-        <span>
-          Env: <strong className="mono">{environment}</strong>
-        </span>
+        {route ? <span className="mono">{route}</span> : null}
+        <span className="mono">{incident.incident_id}</span>
+        <span className="mono">v{versionLabel}</span>
       </span>
+
+      <span className="incident-card-summary">{summaryLine}</span>
 
       <IncidentStatusStrip
         lifecycle={incident.lifecycle}
@@ -43,13 +41,17 @@ export function IncidentCard({ incident, selected, onSelect }: IncidentCardProps
         decision={incident.decision}
       />
 
-      <span className="incident-card-footer tabular-nums">
-        <span className="mono">as_of: {asOf}</span>
-        <span className="mono">v{versionLabel}</span>
-        <span>Gaps: {incident.gaps.length}</span>
-        <span>Degraded: {incident.degraded_sources.length}</span>
-        <span>Plans: {incident.plans.length}</span>
-      </span>
+      {incident.gaps.length > 0 ||
+      incident.degraded_sources.length > 0 ||
+      incident.plans.length > 0 ? (
+        <span className="incident-card-footer tabular-nums">
+          {incident.plans.length > 0 ? <span>Plans: {incident.plans.length}</span> : null}
+          {incident.gaps.length > 0 ? <span>Gaps: {incident.gaps.length}</span> : null}
+          {incident.degraded_sources.length > 0 ? (
+            <span>Degraded: {incident.degraded_sources.length}</span>
+          ) : null}
+        </span>
+      ) : null}
     </button>
   );
 }
