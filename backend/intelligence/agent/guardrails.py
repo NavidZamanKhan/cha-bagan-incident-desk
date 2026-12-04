@@ -37,7 +37,11 @@ from backend.contracts import (
     ToolProposal,
 )
 from backend.intelligence.agent.config import AgentConfig
-from backend.intelligence.agent.models import AgentStopReason, ToolCategory
+from backend.intelligence.agent.models import (
+    AgentStopReason,
+    ToolCategory,
+    WriteExecutionPolicy,
+)
 from backend.intelligence.agent.ports import ToolRuntimeContext
 from backend.intelligence.agent.tools import (
     DEFAULT_TOOL_SPECS,
@@ -795,13 +799,17 @@ class AgentGuardrails:
         *,
         tool_specs: Mapping[str, ToolSpec] = DEFAULT_TOOL_SPECS,
         allowed_operations: frozenset[str] = ALLOWED_PROPOSED_OPERATIONS,
-        allow_write_execution: bool = False,
+        write_policy: WriteExecutionPolicy | None = None,
     ) -> None:
         self._config = config
         self._tool_specs = tool_specs
         self._allowed_operations = allowed_operations
-        # Executable remediation stays disabled until A7 authorization integration.
-        self._allow_write_execution = bool(allow_write_execution)
+        self._write_policy = write_policy or WriteExecutionPolicy()
+
+    @property
+    def write_policy(self) -> WriteExecutionPolicy:
+        """Return the active immutable write-enablement policy."""
+        return self._write_policy
 
     def prepare_inputs(
         self,
@@ -1110,9 +1118,47 @@ class AgentGuardrails:
                 ),
             )
 
-        # Executable remediation remains disabled until A7 authorization integration
-        if tool_cat == ToolCategory.WRITE and not self._allow_write_execution:
-            msg = f"Executable remediation tool {proposal.tool_name!r} is disabled until A7 authorization."
+        # Deterministic autonomy ceiling enforcement (outside model)
+        killed = bool(
+            runtime.kill_switch_active
+            or self._config.autonomy.kill_switch
+            or (
+                runtime.safety_snapshot is not None
+                and runtime.safety_snapshot.kill_switch_enabled
+            )
+        )
+        effective = AutonomyLevel.L0 if killed else runtime.autonomy_level
+        if effective == AutonomyLevel.L0 and tool_cat != ToolCategory.READ:
+            reason_code = "KILL_SWITCH_ACTIVE" if killed else "AUTONOMY_ESCALATION"
+            stop_reason = (
+                AgentStopReason.KILL_SWITCH_ACTIVE if killed else AgentStopReason.GUARD_REFUSED
+            )
+            msg = f"Tool {proposal.tool_name!r} ({tool_cat.value}) exceeds effective autonomy L0."
+            return GuardedReplyResult(
+                stop_reason=stop_reason,
+                reasoning_summary=reasoning_summary,
+                error_code=reason_code,
+                error_detail=msg,
+                guard_trace=_guard_trace(
+                    "policy_guard", GuardOutcome.REFUSE, reason_code, msg
+                ),
+            )
+
+        if effective == AutonomyLevel.L1 and tool_cat == ToolCategory.WRITE:
+            msg = f"Write tool {proposal.tool_name!r} exceeds effective autonomy L1."
+            return GuardedReplyResult(
+                stop_reason=AgentStopReason.GUARD_REFUSED,
+                reasoning_summary=reasoning_summary,
+                error_code="AUTONOMY_ESCALATION",
+                error_detail=msg,
+                guard_trace=_guard_trace(
+                    "policy_guard", GuardOutcome.REFUSE, "AUTONOMY_ESCALATION", msg
+                ),
+            )
+
+        # Single consistent write-enablement policy (real remediation locked off)
+        if tool_cat == ToolCategory.WRITE and not self._write_policy.allow_write_dispatch:
+            msg = f"Executable write tool {proposal.tool_name!r} is disabled by WriteExecutionPolicy."
             return GuardedReplyResult(
                 stop_reason=AgentStopReason.GUARD_REFUSED,
                 reasoning_summary=reasoning_summary,
@@ -1167,37 +1213,6 @@ class AgentGuardrails:
                         "output_guard", GuardOutcome.REFUSE, "INSUFFICIENT_EVIDENCE", msg
                     ),
                 )
-
-        # Deterministic autonomy ceiling enforcement (outside model)
-        killed = runtime.kill_switch_active or self._config.autonomy.kill_switch
-        effective = AutonomyLevel.L0 if killed else runtime.autonomy_level
-        if effective == AutonomyLevel.L0 and tool_cat != ToolCategory.READ:
-            reason_code = "KILL_SWITCH_ACTIVE" if killed else "AUTONOMY_ESCALATION"
-            stop_reason = (
-                AgentStopReason.KILL_SWITCH_ACTIVE if killed else AgentStopReason.GUARD_REFUSED
-            )
-            msg = f"Tool {proposal.tool_name!r} ({tool_cat.value}) exceeds effective autonomy L0."
-            return GuardedReplyResult(
-                stop_reason=stop_reason,
-                reasoning_summary=reasoning_summary,
-                error_code=reason_code,
-                error_detail=msg,
-                guard_trace=_guard_trace(
-                    "policy_guard", GuardOutcome.REFUSE, reason_code, msg
-                ),
-            )
-
-        if effective == AutonomyLevel.L1 and tool_cat == ToolCategory.WRITE:
-            msg = f"Write tool {proposal.tool_name!r} exceeds effective autonomy L1."
-            return GuardedReplyResult(
-                stop_reason=AgentStopReason.GUARD_REFUSED,
-                reasoning_summary=reasoning_summary,
-                error_code="AUTONOMY_ESCALATION",
-                error_detail=msg,
-                guard_trace=_guard_trace(
-                    "policy_guard", GuardOutcome.REFUSE, "AUTONOMY_ESCALATION", msg
-                ),
-            )
 
         return GuardedReplyResult(
             action="tool_call",

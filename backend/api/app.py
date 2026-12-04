@@ -709,7 +709,7 @@ def create_app(
                 total=item.total,
                 unit="requests",
                 coverage=item.coverage,
-                quality=DataQuality.MEASURED if item.total else DataQuality.MISSING,
+                quality=DataQuality.MEASURED if item.total else DataQuality.UNAVAILABLE,
                 config_version="contract-v0.1",
             )
             for item in body.post_effect_sli

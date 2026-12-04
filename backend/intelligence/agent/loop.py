@@ -10,11 +10,13 @@ guardrails (`backend.intelligence.agent.guardrails`), preserving original
 observations and evidence bundles unmodified for auditability.
 """
 
-import json
 from collections.abc import Callable
+from dataclasses import replace
+import json
 from typing import Any
 
 from backend.contracts import (
+    AgentBudget,
     AutonomyLevel,
     ChangePageWithSourceReceipts,
     Clock,
@@ -32,6 +34,13 @@ from backend.contracts import (
     TraceGraph,
     canonical_payload_digest,
 )
+from backend.intelligence.agent.autonomy import AutonomyController
+from backend.intelligence.agent.budgets import (
+    BudgetTracker,
+    PlatformActionWindow,
+    compute_step_token_charge,
+    estimate_input_payload_chars,
+)
 from backend.intelligence.agent.config import AgentConfig
 from backend.intelligence.agent.guardrails import (
     MAX_RAW_REPLY_BYTES,
@@ -45,6 +54,7 @@ from backend.intelligence.agent.models import (
     AgentStopReason,
     BudgetUsage,
     ToolCategory,
+    WriteExecutionPolicy,
 )
 from backend.intelligence.agent.ports import ToolRuntimeContext
 from backend.intelligence.agent.tools import DEFAULT_TOOL_SPECS, ToolExecutionResult, ToolRegistry
@@ -52,37 +62,79 @@ from backend.intelligence.agent.trajectory import build_trajectory_step
 
 _RUNTIME_STEP_SCHEMA = "runtime_step_result.v1"
 
-
 def _read_evidence_refs(value: Any, run_id: str) -> tuple[str, ...]:
     """Admit source references only from typed read results bound to this run."""
     refs: list[str] = []
     if isinstance(value, SeriesSet) and value.quality is not DataQuality.UNAVAILABLE:
-        refs.extend(series.labels.get("source_ref", "") for series in value.series
-                    if series.labels.get("run_id") == run_id)
+        refs.extend(
+            series.labels.get("source_ref", "")
+            for series in value.series
+            if series.labels.get("run_id") == run_id
+        )
     elif isinstance(value, Page):
-        refs.extend(item.source_ref for item in value.items
-                    if getattr(item, "run_id", None) == run_id
-                    and isinstance(getattr(item, "source_ref", None), str))
+        refs.extend(
+            item.source_ref
+            for item in value.items
+            if getattr(item, "run_id", None) == run_id
+            and isinstance(getattr(item, "source_ref", None), str)
+        )
     elif isinstance(value, ChangePageWithSourceReceipts):
         refs.extend(item.source_ref for item in value.items if item.run_id == run_id)
     elif isinstance(value, Revision):
         refs.extend(item.source_ref for item in value.changes if item.run_id == run_id)
     elif isinstance(value, TraceGraph):
-        refs.extend(span.attributes.get("source_ref", "") for span in value.spans
-                    if span.attributes.get("run_id") == run_id)
+        refs.extend(
+            span.attributes.get("source_ref", "")
+            for span in value.spans
+            if span.attributes.get("run_id") == run_id
+        )
     return tuple(dict.fromkeys(ref for ref in refs if isinstance(ref, str) and ref.strip()))
 
-_REFUSAL_ERROR_CODES: frozenset[str] = frozenset(
+
+_TERMINAL_STOP_BY_ERROR: dict[str, AgentStopReason] = {
+    "KILL_SWITCH_ACTIVE": AgentStopReason.KILL_SWITCH_ACTIVE,
+    "KILL_VERSION_CHANGED": AgentStopReason.KILL_SWITCH_ACTIVE,
+    "OPERATOR_TAKEN_OVER": AgentStopReason.AUTONOMY_RESTRICTED,
+    "AUTONOMY_RESTRICTED": AgentStopReason.AUTONOMY_RESTRICTED,
+    "APPROVAL_REQUIRED": AgentStopReason.ESCALATION_REQUIRED,
+    "APPROVAL_TIMEOUT": AgentStopReason.ESCALATION_REQUIRED,
+    "APPROVAL_EXPIRED": AgentStopReason.ESCALATION_REQUIRED,
+    "APPROVAL_EXPIRY_MISSING": AgentStopReason.ESCALATION_REQUIRED,
+    "APPROVAL_INVALID_TIMESTAMP": AgentStopReason.ESCALATION_REQUIRED,
+    "APPROVAL_INVALIDATED": AgentStopReason.ESCALATION_REQUIRED,
+    "APPROVAL_ESCALATED": AgentStopReason.ESCALATION_REQUIRED,
+    "APPROVAL_REJECTED": AgentStopReason.GUARD_REFUSED,
+    "APPROVAL_REPLAYED": AgentStopReason.GUARD_REFUSED,
+    "APPROVAL_UNTRUSTED_SOURCE": AgentStopReason.GUARD_REFUSED,
+    "APPROVAL_UNTRUSTED_ACTOR": AgentStopReason.GUARD_REFUSED,
+    "APPROVAL_UNTRUSTED_ROLE": AgentStopReason.GUARD_REFUSED,
+    "APPROVAL_ACTION_MISMATCH": AgentStopReason.GUARD_REFUSED,
+    "APPROVAL_TARGET_MISMATCH": AgentStopReason.GUARD_REFUSED,
+    "APPROVAL_DIGEST_MISMATCH": AgentStopReason.GUARD_REFUSED,
+    "APPROVAL_PLAN_MISMATCH": AgentStopReason.GUARD_REFUSED,
+    "APPROVAL_REF_MISMATCH": AgentStopReason.GUARD_REFUSED,
+    "APPROVAL_FUTURE_DATED": AgentStopReason.GUARD_REFUSED,
+    "POLICY_VERSION_CHANGED": AgentStopReason.GUARD_REFUSED,
+    "SAFETY_SNAPSHOT_MISSING": AgentStopReason.GUARD_REFUSED,
+    "SAFETY_SNAPSHOT_MISMATCH": AgentStopReason.GUARD_REFUSED,
+    "SAFETY_SNAPSHOT_STALE": AgentStopReason.GUARD_REFUSED,
+    "SAFETY_SNAPSHOT_FUTURE_DATED": AgentStopReason.GUARD_REFUSED,
+    "SAFETY_SNAPSHOT_INVALID_TIMESTAMP": AgentStopReason.GUARD_REFUSED,
+    "GUARD_UNAVAILABLE": AgentStopReason.GUARD_REFUSED,
+    "GUARD_EVALUATION_ERROR": AgentStopReason.GUARD_REFUSED,
+    "GUARD_NOT_AUTHORITATIVE": AgentStopReason.GUARD_REFUSED,
+    "GUARD_REFUSED": AgentStopReason.GUARD_REFUSED,
+    "EMERGENCY_HOLD": AgentStopReason.GUARD_REFUSED,
+    "L3_REQUIRES_REVERSIBLE_IDEMPOTENT": AgentStopReason.GUARD_REFUSED,
+    "WRITE_DISABLED": AgentStopReason.GUARD_REFUSED,
+    "FORBIDDEN": AgentStopReason.GUARD_REFUSED,
+}
+
+_REFUSAL_ERROR_CODES: frozenset[str] = frozenset(_TERMINAL_STOP_BY_ERROR.keys()) | frozenset(
     {
-        "KILL_SWITCH_ACTIVE",
-        "AUTONOMY_RESTRICTED",
         "AUTONOMY_ESCALATION",
-        "GUARD_REFUSED",
-        "L3_REQUIRES_REVERSIBLE_IDEMPOTENT",
         "TOOL_NOT_ALLOWED",
         "OUT_OF_POLICY_ACTION",
-        "APPROVAL_REQUIRED",
-        "FORBIDDEN",
     }
 )
 
@@ -195,45 +247,63 @@ class AgentLoop:
         clock: Clock,
         *,
         guardrails: AgentGuardrails | None = None,
+        autonomy_controller: AutonomyController | None = None,
+        write_policy: WriteExecutionPolicy | None = None,
+        platform_action_window: PlatformActionWindow | None = None,
     ) -> None:
+        resolved_policy = write_policy or tool_registry.write_policy
+        if resolved_policy != tool_registry.write_policy:
+            raise ValueError("AgentLoop write_policy conflicts with ToolRegistry.write_policy.")
+
+        resolved_autonomy = autonomy_controller or tool_registry.autonomy_controller
+        if resolved_autonomy.write_policy != resolved_policy:
+            raise ValueError(
+                "AgentLoop write_policy conflicts with AutonomyController.write_policy."
+            )
+
+        resolved_guardrails = guardrails or AgentGuardrails(config, write_policy=resolved_policy)
+        if resolved_guardrails.write_policy != resolved_policy:
+            raise ValueError("AgentLoop write_policy conflicts with AgentGuardrails.write_policy.")
+
         self._config = config
         self._reasoning = reasoning
         self._registry = tool_registry
         self._clock = clock
-        self._guardrails = guardrails or AgentGuardrails(config)
+        self._write_policy = resolved_policy
+        self._autonomy = resolved_autonomy
+        self._guardrails = resolved_guardrails
+        self._platform_window = platform_action_window or PlatformActionWindow()
+
+    @property
+    def write_policy(self) -> WriteExecutionPolicy:
+        """Return the single consistent write-enablement policy across loop, guardrails, and registry."""
+        return self._write_policy
 
     def _allowed_tools_for_runtime(self, runtime: ToolRuntimeContext) -> tuple[str, ...]:
-        """Expose only non-write allowlisted tools (executable remediation stays disabled until A7)."""
-        killed = runtime.kill_switch_active or self._config.autonomy.kill_switch
-        effective = AutonomyLevel.L0 if killed else runtime.autonomy_level
+        """Expose only tools permitted by effective autonomy and WriteExecutionPolicy."""
         names: list[str] = []
         for tool_name in self._registry.allowed_tool_names():
             cat = self._config.tools.category_of(tool_name)
+            if cat is None:
+                continue
+            effective, kill_active, taken_over = self._autonomy.effective_autonomy(
+                tool_name, cat, runtime
+            )
+            if cat == ToolCategory.READ:
+                names.append(tool_name)
+                continue
+            if kill_active or taken_over or effective == AutonomyLevel.L0:
+                continue
+            if cat == ToolCategory.PROPOSE:
+                names.append(tool_name)
+                continue
             if cat == ToolCategory.WRITE:
-                continue
-            if effective == AutonomyLevel.L0 and cat != ToolCategory.READ:
-                continue
-            names.append(tool_name)
+                if self._write_policy.allow_write_dispatch and effective in (
+                    AutonomyLevel.L2,
+                    AutonomyLevel.L3,
+                ):
+                    names.append(tool_name)
         return tuple(names)
-
-    def _check_budget(
-        self,
-        usage: BudgetUsage,
-        elapsed_s: float,
-        *,
-        pending_tokens: int = 0,
-        pending_tool_call: bool = False,
-    ) -> AgentStopReason | None:
-        budgets = self._config.budgets
-        if elapsed_s >= budgets.max_wall_clock_seconds:
-            return AgentStopReason.TIMEOUT
-        if usage.steps >= budgets.max_agent_steps:
-            return AgentStopReason.BUDGET_EXHAUSTED
-        if usage.tokens + pending_tokens > budgets.max_tokens:
-            return AgentStopReason.BUDGET_EXHAUSTED
-        if pending_tool_call and usage.tool_calls >= budgets.max_tool_calls:
-            return AgentStopReason.BUDGET_EXHAUSTED
-        return None
 
     def _refresh_runtime(
         self,
@@ -264,7 +334,11 @@ class AgentLoop:
         evidence_bundle: EvidenceBundle | None = None,
     ) -> AgentRunState:
         """Execute the bounded loop until stop, budget breach, or guardrail halt."""
-        start_mono = self._clock.monotonic_elapsed()
+        tracker = BudgetTracker(
+            self._config.budgets,
+            self._clock,
+            platform_window=self._platform_window,
+        )
         current_runtime = runtime
         obs = initial_observation
         history: list[str] = list(initial_history)
@@ -279,7 +353,7 @@ class AgentLoop:
         while True:
             step_index = state.usage.steps
             step_start_mono = self._clock.monotonic_elapsed()
-            elapsed_s = max(0.0, step_start_mono - start_mono)
+            elapsed_s = tracker.elapsed_seconds()
 
             # Keep original observation separate for audit digest; sanitize a copy for model input
             obs = ObservationDigest(
@@ -302,21 +376,21 @@ class AgentLoop:
             )
 
             # Checkpoint 1: Budget & timeout check BEFORE reasoning
-            pre_breach = self._check_budget(state.usage, elapsed_s)
-            if pre_breach is not None:
+            pre_check = tracker.check_pre_reasoning(state.usage)
+            if pre_check.exceeded and pre_check.stop_reason is not None:
                 step = build_trajectory_step(
                     run_id=obs.run_id,
                     incident_id=obs.incident_id,
                     step_index=step_index,
                     input_digest=input_digest,
-                    reasoning_summary=f"Halted before reasoning due to {pre_breach.value}.",
+                    reasoning_summary=f"Halted before reasoning due to {pre_check.stop_reason.value}.",
                     tool_name=None,
                     arguments=None,
                     result_ref=None,
-                    error=pre_breach.value.upper(),
-                    guard_trace=None,
+                    error=pre_check.detail or pre_check.stop_reason.value.upper(),
+                    guard_trace=pre_check.guard_trace,
                     duration_ms=0.0,
-                    stop_reason=pre_breach.value,
+                    stop_reason=pre_check.stop_reason.value,
                 )
                 return state.with_step(
                     step,
@@ -328,22 +402,40 @@ class AgentLoop:
                         actions_this_hour=state.usage.actions_this_hour,
                         plan_digests=state.usage.plan_digests,
                     ),
-                    stop_reason=pre_breach,
+                    stop_reason=pre_check.stop_reason,
                 )
 
             # Input Guardrail: Sanitize ALL model-facing untrusted data (observation + previous_results)
             input_guard = self._guardrails.prepare_inputs(obs, tuple(history))
             input_trace = input_guard.guard_trace
 
-            # Plan: Invoke injected Reasoning port with sanitized inputs only
+            # Propagate the remaining physical execution budget into EVERY reasoning request
+            remaining_s = tracker.remaining_wall_clock_seconds()
+            step_budget = AgentBudget(
+                max_agent_steps=self._config.budgets.max_agent_steps,
+                max_tool_calls=self._config.budgets.max_tool_calls,
+                max_tokens=self._config.budgets.max_tokens,
+                max_wall_clock_seconds=remaining_s,
+                max_identical_plans=self._config.budgets.max_identical_plans,
+                max_actions_per_hour=self._config.budgets.max_actions_per_hour,
+            )
+            existing_deadline = current_runtime.run_context.deadline_s
+            effective_deadline = (
+                min(float(existing_deadline), remaining_s)
+                if existing_deadline is not None
+                else remaining_s
+            )
+            step_context = replace(current_runtime.run_context, deadline_s=effective_deadline)
+
+            # Plan: Invoke injected Reasoning port with sanitized inputs and remaining budget
             allowed_tools = self._allowed_tools_for_runtime(current_runtime)
             try:
                 reply = self._reasoning.next_step(
                     input_guard.sanitized_observation,
                     allowed_tools,
-                    self._config.budgets,
+                    step_budget,
                     input_guard.sanitized_history,
-                    current_runtime.run_context,
+                    step_context,
                 )
             except Exception as exc:  # noqa: BLE001 - fail closed on injected reasoning failures
                 now_mono = self._clock.monotonic_elapsed()
@@ -361,43 +453,54 @@ class AgentLoop:
                     duration_ms=(now_mono - step_start_mono) * 1000.0,
                     stop_reason=AgentStopReason.ESCALATION_REQUIRED.value,
                 )
-                new_usage = state.usage.with_step(wall_clock_seconds=max(0.0, now_mono - start_mono))
+                new_usage = state.usage.with_step(wall_clock_seconds=tracker.elapsed_seconds())
                 return state.with_step(step, new_usage, stop_reason=AgentStopReason.ESCALATION_REQUIRED)
 
             in_tok = reply.usage.input_tokens
             out_tok = reply.usage.output_tokens
-            step_tokens = (in_tok or 0) + (out_tok or 0)
+            input_chars = estimate_input_payload_chars(
+                input_guard.sanitized_observation.summary,
+                input_guard.sanitized_observation.gaps,
+                input_guard.sanitized_history,
+            )
+            charged_tokens, was_estimated, tok_err = compute_step_token_charge(
+                reply, input_chars_estimate=input_chars
+            )
+            step_tokens = charged_tokens or 0
+            if was_estimated and step_tokens > 0:
+                tracker.record_estimated_tokens(step_tokens)
+
             after_reason_mono = self._clock.monotonic_elapsed()
-            elapsed_after_reason = max(0.0, after_reason_mono - start_mono)
+            elapsed_after_reason = tracker.elapsed_seconds()
 
             # Checkpoint 2: Budget & timeout check IMMEDIATELY AFTER reasoning (before any tool)
-            post_reason_breach = self._check_budget(
+            post_check = tracker.check_post_reasoning(
                 state.usage,
-                elapsed_after_reason,
                 pending_tokens=step_tokens,
+                token_error=tok_err,
             )
-            if post_reason_breach is not None:
+            if post_check.exceeded and post_check.stop_reason is not None:
                 step = build_trajectory_step(
                     run_id=obs.run_id,
                     incident_id=obs.incident_id,
                     step_index=step_index,
                     input_digest=input_digest,
-                    reasoning_summary=f"Halted after reasoning due to {post_reason_breach.value}.",
+                    reasoning_summary=f"Halted after reasoning due to {post_check.stop_reason.value}.",
                     tool_name=None,
                     arguments=None,
                     result_ref=None,
-                    error=post_reason_breach.value.upper(),
-                    guard_trace=input_trace,
+                    error=post_check.detail or post_check.stop_reason.value.upper(),
+                    guard_trace=merge_guard_traces(input_trace, post_check.guard_trace),
                     duration_ms=(after_reason_mono - step_start_mono) * 1000.0,
                     input_tokens=in_tok,
                     output_tokens=out_tok,
-                    stop_reason=post_reason_breach.value,
+                    stop_reason=post_check.stop_reason.value,
                 )
                 new_usage = state.usage.with_step(
                     tokens_delta=step_tokens,
                     wall_clock_seconds=elapsed_after_reason,
                 )
-                return state.with_step(step, new_usage, stop_reason=post_reason_breach)
+                return state.with_step(step, new_usage, stop_reason=post_check.stop_reason)
 
             # Output, Tool & Policy Guardrails (single authoritative strict parser + schema/grounding/policy)
             parsed = self._guardrails.validate_reply(
@@ -434,41 +537,7 @@ class AgentLoop:
 
             proposal = parsed.proposal
             tool_cat = self._config.tools.category_of(proposal.tool_name)
-
-            # Identical-plan loop check before dispatch
-            plan_digest: str | None = None
-            if proposal.tool_name == "propose_plan":
-                plan_digest = canonical_payload_digest(
-                    {"tool_name": proposal.tool_name, "arguments": proposal.arguments}
-                )
-                if state.usage.identical_plan_count(plan_digest) + 1 >= self._config.budgets.max_identical_plans:
-                    msg = "Identical recovery plan proposed repeatedly; halting loop."
-                    gt = merge_guard_traces(
-                        input_trace,
-                        _guard_refusal("repeated_plan", "REPEATED_PLAN", msg),
-                    )
-                    step = build_trajectory_step(
-                        run_id=obs.run_id,
-                        incident_id=obs.incident_id,
-                        step_index=step_index,
-                        input_digest=input_digest,
-                        reasoning_summary=parsed.reasoning_summary,
-                        tool_name=proposal.tool_name,
-                        arguments=proposal.arguments,
-                        result_ref=None,
-                        error=msg,
-                        guard_trace=gt,
-                        duration_ms=(after_reason_mono - step_start_mono) * 1000.0,
-                        input_tokens=in_tok,
-                        output_tokens=out_tok,
-                        stop_reason=AgentStopReason.REPEATED_PLAN.value,
-                    )
-                    new_usage = state.usage.with_step(
-                        tokens_delta=step_tokens,
-                        wall_clock_seconds=elapsed_after_reason,
-                        plan_digest=plan_digest,
-                    )
-                    return state.with_step(step, new_usage, stop_reason=AgentStopReason.REPEATED_PLAN)
+            assert tool_cat is not None
 
             # Refresh trusted autonomy & kill-switch state IMMEDIATELY BEFORE tool dispatch
             refreshed_runtime, refresh_err = self._refresh_runtime(
@@ -499,7 +568,7 @@ class AgentLoop:
                 )
                 new_usage = state.usage.with_step(
                     tokens_delta=step_tokens,
-                    wall_clock_seconds=max(0.0, now_mono - start_mono),
+                    wall_clock_seconds=tracker.elapsed_seconds(),
                 )
                 return AgentRunState(
                     context=state.context,
@@ -512,7 +581,14 @@ class AgentLoop:
                 )
 
             current_runtime = refreshed_runtime
-            is_killed = current_runtime.kill_switch_active or self._config.autonomy.kill_switch
+            is_killed = bool(
+                current_runtime.kill_switch_active
+                or self._config.autonomy.kill_switch
+                or (
+                    current_runtime.safety_snapshot is not None
+                    and current_runtime.safety_snapshot.kill_switch_enabled
+                )
+            )
             if is_killed and tool_cat != ToolCategory.READ:
                 msg = "Kill switch active; non-read tool dispatch blocked."
                 gt = merge_guard_traces(
@@ -538,7 +614,7 @@ class AgentLoop:
                 )
                 new_usage = state.usage.with_step(
                     tokens_delta=step_tokens,
-                    wall_clock_seconds=max(0.0, now_mono - start_mono),
+                    wall_clock_seconds=tracker.elapsed_seconds(),
                 )
                 return AgentRunState(
                     context=state.context,
@@ -579,7 +655,7 @@ class AgentLoop:
                 )
                 new_usage = state.usage.with_step(
                     tokens_delta=step_tokens,
-                    wall_clock_seconds=max(0.0, now_mono - start_mono),
+                    wall_clock_seconds=tracker.elapsed_seconds(),
                 )
                 return AgentRunState(
                     context=state.context,
@@ -591,47 +667,102 @@ class AgentLoop:
                     stop_reason=stop_reason,
                 )
 
-            # Checkpoint 3: Budget & timeout check IMMEDIATELY BEFORE tool dispatch
+            # Checkpoint 3: Budget, timeout, repeated-plan & hourly-quota check IMMEDIATELY BEFORE dispatch
             pre_dispatch_mono = self._clock.monotonic_elapsed()
-            elapsed_pre_dispatch = max(0.0, pre_dispatch_mono - start_mono)
-            pre_dispatch_breach = self._check_budget(
+            dispatch_check = tracker.check_pre_dispatch(
                 state.usage,
-                elapsed_pre_dispatch,
+                tool_name=proposal.tool_name,
+                category=tool_cat,
+                arguments=proposal.arguments,
                 pending_tokens=step_tokens,
-                pending_tool_call=True,
+                safety_snapshot=current_runtime.safety_snapshot,
             )
-            if pre_dispatch_breach is not None:
+            plan_digest = dispatch_check.plan_digest
+            if dispatch_check.exceeded and dispatch_check.stop_reason is not None:
                 step = build_trajectory_step(
                     run_id=obs.run_id,
                     incident_id=obs.incident_id,
                     step_index=step_index,
                     input_digest=input_digest,
-                    reasoning_summary=f"Halted before tool dispatch due to {pre_dispatch_breach.value}.",
+                    reasoning_summary=(
+                        parsed.reasoning_summary
+                        or f"Halted before tool dispatch due to {dispatch_check.stop_reason.value}."
+                    ),
                     tool_name=proposal.tool_name,
                     arguments=proposal.arguments,
                     result_ref=None,
-                    error=pre_dispatch_breach.value.upper(),
-                    guard_trace=input_trace,
+                    error=dispatch_check.detail or dispatch_check.stop_reason.value.upper(),
+                    guard_trace=merge_guard_traces(input_trace, dispatch_check.guard_trace),
                     duration_ms=(pre_dispatch_mono - step_start_mono) * 1000.0,
                     input_tokens=in_tok,
                     output_tokens=out_tok,
-                    stop_reason=pre_dispatch_breach.value,
+                    stop_reason=dispatch_check.stop_reason.value,
                 )
                 new_usage = state.usage.with_step(
                     tokens_delta=step_tokens,
-                    wall_clock_seconds=elapsed_pre_dispatch,
+                    wall_clock_seconds=tracker.elapsed_seconds(),
+                    plan_digest=plan_digest,
                 )
-                return state.with_step(step, new_usage, stop_reason=pre_dispatch_breach)
+                return state.with_step(step, new_usage, stop_reason=dispatch_check.stop_reason)
 
-            # Act: Dispatch strictly through A2 ToolRegistry
+            # Act: Dispatch strictly through A2/A7 ToolRegistry
             exec_res: ToolExecutionResult = self._registry.execute(proposal, current_runtime)
             end_mono = self._clock.monotonic_elapsed()
-            elapsed_end = max(0.0, end_mono - start_mono)
+            elapsed_end = tracker.elapsed_seconds()
             read_refs = (
                 _read_evidence_refs(exec_res.value, current_runtime.run_context.run_id)
-                if exec_res.ok and tool_cat == ToolCategory.READ else ()
+                if exec_res.ok and tool_cat == ToolCategory.READ
+                else ()
             )
 
+            # Reliability Guard: Never auto-retry ambiguous external effects without reconciliation
+            ambiguous_check = tracker.check_ambiguous_effect(
+                category=tool_cat,
+                outcome=exec_res.outcome,
+                error_code=exec_res.error_code,
+            )
+            if ambiguous_check is not None:
+                if proposal.arguments.get("dry_run") is not True:
+                    tracker.record_write_dispatch()
+                step = build_trajectory_step(
+                    run_id=obs.run_id,
+                    incident_id=obs.incident_id,
+                    step_index=step_index,
+                    input_digest=input_digest,
+                    reasoning_summary=parsed.reasoning_summary,
+                    tool_name=proposal.tool_name,
+                    arguments=proposal.arguments,
+                    result_ref=None,
+                    error=ambiguous_check.detail,
+                    guard_trace=merge_guard_traces(
+                        input_trace,
+                        rechecked.guard_trace,
+                        exec_res.guard_trace,
+                        ambiguous_check.guard_trace,
+                    ),
+                    duration_ms=(end_mono - step_start_mono) * 1000.0,
+                    input_tokens=in_tok,
+                    output_tokens=out_tok,
+                    stop_reason=AgentStopReason.ESCALATION_REQUIRED.value,
+                )
+                new_usage = state.usage.with_step(
+                    tool_calls_delta=1,
+                    tokens_delta=step_tokens,
+                    wall_clock_seconds=elapsed_end,
+                    actions_delta=0 if proposal.arguments.get("dry_run") is True else 1,
+                    plan_digest=plan_digest,
+                )
+                return AgentRunState(
+                    context=state.context,
+                    incident_id=state.incident_id,
+                    autonomy_level=current_runtime.autonomy_level,
+                    kill_switch_active=is_killed,
+                    usage=new_usage,
+                    trajectory=state.trajectory + (step,),
+                    stop_reason=AgentStopReason.ESCALATION_REQUIRED,
+                )
+
+            actions_delta = 0
             if exec_res.ok:
                 result_status = "ok"
                 result_ref = (
@@ -640,6 +771,9 @@ class AgentLoop:
                     else (read_refs[0] if read_refs else f"tool:{proposal.tool_name}:step-{step_index}")
                 )
                 error_text = None
+                if tool_cat == ToolCategory.WRITE and proposal.arguments.get("dry_run") is not True:
+                    tracker.record_write_dispatch()
+                    actions_delta = 1
             elif exec_res.error_code in _REFUSAL_ERROR_CODES:
                 result_status = "refused"
                 result_ref = None
@@ -658,7 +792,8 @@ class AgentLoop:
                     error_code=exec_res.error_code,
                 )
             )
-            next_refs = tuple(dict.fromkeys((*obs.evidence_refs, *read_refs)))
+            admitted_read_refs = read_refs if evidence_bundle is None else ()
+            next_refs = tuple(dict.fromkeys((*obs.evidence_refs, *admitted_read_refs)))
             next_gaps = (obs.gaps + (exec_res.gap.code,)
                          if exec_res.gap is not None and exec_res.gap.code not in obs.gaps
                          else obs.gaps)
@@ -675,6 +810,11 @@ class AgentLoop:
             step_guard_trace = merge_guard_traces(
                 input_trace, rechecked.guard_trace, exec_res.guard_trace
             )
+            terminal_stop = (
+                _TERMINAL_STOP_BY_ERROR.get(exec_res.error_code or "")
+                if not exec_res.ok
+                else None
+            )
             step = build_trajectory_step(
                 run_id=obs.run_id,
                 incident_id=obs.incident_id,
@@ -689,14 +829,31 @@ class AgentLoop:
                 duration_ms=(end_mono - step_start_mono) * 1000.0,
                 input_tokens=in_tok,
                 output_tokens=out_tok,
-                stop_reason=None,
+                stop_reason=terminal_stop.value if terminal_stop is not None else None,
             )
             new_usage = state.usage.with_step(
                 tool_calls_delta=1,
                 tokens_delta=step_tokens,
                 wall_clock_seconds=elapsed_end,
+                actions_delta=actions_delta,
                 plan_digest=plan_digest,
             )
+            if terminal_stop is not None:
+                return AgentRunState(
+                    context=state.context,
+                    incident_id=state.incident_id,
+                    autonomy_level=(
+                        AutonomyLevel.L0
+                        if terminal_stop == AgentStopReason.KILL_SWITCH_ACTIVE
+                        else current_runtime.autonomy_level
+                    ),
+                    kill_switch_active=(
+                        True if terminal_stop == AgentStopReason.KILL_SWITCH_ACTIVE else is_killed
+                    ),
+                    usage=new_usage,
+                    trajectory=state.trajectory + (step,),
+                    stop_reason=terminal_stop,
+                )
             state = AgentRunState(
                 context=state.context,
                 incident_id=state.incident_id,

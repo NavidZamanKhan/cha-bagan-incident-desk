@@ -9,12 +9,10 @@ from typing import Any
 
 from backend.contracts import (
     ActionOperation,
-    AutonomyLevel,
     ChangeSource,
     CommandRequest,
     FilterSpec,
     Gap,
-    GuardOutcome,
     GuardTrace,
     IdempotencyClass,
     Outcome,
@@ -27,26 +25,16 @@ from backend.contracts import (
     TraceRef,
     canonical_payload_digest,
 )
+from backend.intelligence.agent.autonomy import AutonomyController
 from backend.intelligence.agent.config import AgentConfig
-from backend.intelligence.agent.models import ToolCategory
+from backend.intelligence.agent.models import ToolCategory, WriteExecutionPolicy
 from backend.intelligence.agent.ports import AgentDependencies, ToolRuntimeContext
-
-_AUTONOMY_RANK: dict[AutonomyLevel, int] = {
-    AutonomyLevel.L0: 0,
-    AutonomyLevel.L1: 1,
-    AutonomyLevel.L2: 2,
-    AutonomyLevel.L3: 3,
-}
 
 RESERVED_ARGUMENT_KEYS: frozenset[str] = frozenset(
     {"actor", "role", "autonomy_level", "kill_switch", "bypass_guards"}
 )
 
 _MAX_ARG_DEPTH = 4
-
-
-def _min_autonomy(a: AutonomyLevel, b: AutonomyLevel) -> AutonomyLevel:
-    return a if _AUTONOMY_RANK[a] <= _AUTONOMY_RANK[b] else b
 
 
 @dataclass(frozen=True)
@@ -301,15 +289,37 @@ class ToolRegistry:
         config: AgentConfig,
         deps: AgentDependencies,
         specs: Mapping[str, ToolSpec] = DEFAULT_TOOL_SPECS,
+        *,
+        write_policy: WriteExecutionPolicy | None = None,
+        autonomy_controller: AutonomyController | None = None,
     ) -> None:
+        if (
+            write_policy is not None
+            and autonomy_controller is not None
+            and write_policy != autonomy_controller.write_policy
+        ):
+            raise ValueError("ToolRegistry write_policy conflicts with autonomy_controller.write_policy.")
         self._config = config
         self._deps = deps
+        self._autonomy = autonomy_controller or AutonomyController(
+            config, deps.clock, write_policy=write_policy
+        )
         registered: dict[str, ToolSpec] = {}
         for name, spec in specs.items():
             cfg_cat = config.tools.category_of(name)
             if cfg_cat is not None and cfg_cat == spec.category:
                 registered[name] = spec
         self._specs: Mapping[str, ToolSpec] = MappingProxyType(registered)
+
+    @property
+    def write_policy(self) -> WriteExecutionPolicy:
+        """Return the single consistent write-enablement policy."""
+        return self._autonomy.write_policy
+
+    @property
+    def autonomy_controller(self) -> AutonomyController:
+        """Return the AutonomyController bound to this registry."""
+        return self._autonomy
 
     def allowed_tool_names(self) -> tuple[str, ...]:
         """Return registered and allowlisted tool names in sorted order."""
@@ -369,36 +379,29 @@ class ToolRegistry:
                 error_detail=arg_err,
             )
 
-        killed = runtime.kill_switch_active or self._config.autonomy.kill_switch
-        if killed:
-            effective = AutonomyLevel.L0
-        elif spec.category == ToolCategory.WRITE:
-            action_level = self._config.autonomy.effective_level(spec.name)
-            effective = _min_autonomy(runtime.autonomy_level, action_level)
-        else:
-            effective = runtime.autonomy_level
-
-        # L0: READ only; block PROPOSE and WRITE (including dry_run)
-        if effective == AutonomyLevel.L0 and spec.category in (
-            ToolCategory.PROPOSE,
-            ToolCategory.WRITE,
-        ):
+        planned = (
+            self._build_planned_action(spec, proposal, args_copy)
+            if spec.category == ToolCategory.WRITE
+            else None
+        )
+        decision = self._autonomy.evaluate_dispatch(
+            tool_name=spec.name,
+            category=spec.category,
+            arguments=args_copy,
+            runtime=runtime,
+            reversible=spec.reversible,
+            idempotency_class=spec.idempotency_class,
+            planned_action=planned,
+            evaluate_guards=self._deps.evaluate_guards,
+        )
+        if not decision.allowed:
             return ToolExecutionResult(
                 ok=False,
                 tool_name=spec.name,
                 category=spec.category,
-                error_code="KILL_SWITCH_ACTIVE" if killed else "AUTONOMY_RESTRICTED",
-                error_detail="L0 permits read-only tools only.",
-            )
-
-        # L1: READ and PROPOSE only; block ALL WRITE (including dry_run)
-        if effective == AutonomyLevel.L1 and spec.category == ToolCategory.WRITE:
-            return ToolExecutionResult(
-                ok=False,
-                tool_name=spec.name,
-                category=spec.category,
-                error_code="AUTONOMY_RESTRICTED",
-                error_detail="L1 permits proposals only; execution is blocked.",
+                guard_trace=decision.guard_trace,
+                error_code=decision.reason_code,
+                error_detail=decision.detail,
             )
 
         if spec.category == ToolCategory.READ:
@@ -407,33 +410,15 @@ class ToolRegistry:
         if spec.category == ToolCategory.PROPOSE:
             return self._execute_propose(spec, proposal, args_copy, runtime)
 
-        # WRITE at L2 or L3
-        guard_trace: GuardTrace | None = None
-        if effective == AutonomyLevel.L3:
-            if not spec.reversible or spec.idempotency_class != IdempotencyClass.IDEMPOTENT:
-                return ToolExecutionResult(
-                    ok=False,
-                    tool_name=spec.name,
-                    category=spec.category,
-                    error_code="L3_REQUIRES_REVERSIBLE_IDEMPOTENT",
-                    error_detail="L3 permits only reversible, idempotent, allowlisted actions.",
-                )
-            if self._deps.evaluate_guards is not None and runtime.safety_snapshot is not None:
-                planned = self._build_planned_action(spec, proposal, args_copy)
-                guard_trace = self._deps.evaluate_guards(
-                    planned, runtime.safety_snapshot, dict(runtime.policy)
-                )
-                if guard_trace.effective_decision != GuardOutcome.PASS:
-                    return ToolExecutionResult(
-                        ok=False,
-                        tool_name=spec.name,
-                        category=spec.category,
-                        guard_trace=guard_trace,
-                        error_code="GUARD_REFUSED",
-                        error_detail="Backend safety guards did not pass for L3 execution.",
-                    )
-
-        return self._execute_write(spec, args_copy, runtime, guard_trace)
+        # WRITE at L2 or L3: consume L2 replay key and defer final atomic admission to backend
+        self._autonomy.mark_approval_consumed(decision.approval_replay_key)
+        return self._execute_write(
+            spec,
+            args_copy,
+            runtime,
+            decision.guard_trace,
+            action_digest=decision.action_digest,
+        )
 
     def _build_planned_action(
         self,
@@ -562,7 +547,11 @@ class ToolRegistry:
         args: Mapping[str, Any],
         runtime: ToolRuntimeContext,
         guard_trace: GuardTrace | None,
+        *,
+        action_digest: str | None = None,
     ) -> ToolExecutionResult:
+        checkpoint = runtime.approval_checkpoint
+        snapshot = runtime.safety_snapshot
         cmd = CommandRequest(
             command_type=spec.name,
             incident_id=runtime.incident_id,
@@ -574,6 +563,10 @@ class ToolRegistry:
                 "action_id": args.get("action_id"),
                 "approval_ref": args.get("approval_ref"),
                 "reason": args.get("reason"),
+                "action_digest": action_digest,
+                "plan_version": checkpoint.plan_version if checkpoint is not None else None,
+                "policy_version": snapshot.policy_version if snapshot is not None else runtime.policy_version,
+                "kill_version": snapshot.kill_version if snapshot is not None else runtime.kill_version,
             },
             dry_run=args["dry_run"],
         )
