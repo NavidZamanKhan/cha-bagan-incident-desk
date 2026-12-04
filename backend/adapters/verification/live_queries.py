@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from datetime import UTC, datetime
 from urllib.parse import urlencode, urlsplit
 from urllib.request import urlopen
@@ -74,14 +75,14 @@ class PrometheusRequestMetricsQuery:
             if data["resultType"] != "vector" or len(data["result"]) != 1:
                 raise ValueError("Request counter unavailable")
             value = float(data["result"][0]["value"][1])
-            if not 0 <= value < 1_000_000 or abs(value - round(value)) > 0.01:
+            if not math.isfinite(value) or not 0 <= value < 1_000_000:
                 raise ValueError("Request counter is incomplete")
             series = MetricSeries(
                 name=spec.metric_name, series_type="counter",
                 labels={"environment": spec.scope.environment,
                         "service": spec.scope.service or "", "route": spec.scope.route or "",
                         "run_id": context.run_id},
-                points=(MetricPoint(spec.window.end, float(round(value))),),
+                points=(MetricPoint(spec.window.end, value),),
                 source_grain_s=60, coverage=1.0,
             )
             return Result(value=SeriesSet((series,), spec.window, DataQuality.MEASURED))
@@ -104,11 +105,19 @@ class LokiRequestLogQuery:
         if cursor is not None or spec.query != "request_outcome":
             return Result(gap=Gap("QUERY_NOT_ALLOWED", "loki", False, "Unsupported query"))
         try:
-            selector = _labels(spec.scope, context.run_id)
+            if not spec.scope.service or not spec.scope.environment:
+                raise ValueError("Environment and service are required")
+            selector = f'{{service_name={json.dumps(spec.scope.service)}}}'
+            filters = [
+                f'environment={json.dumps(spec.scope.environment)}',
+                f'service={json.dumps(spec.scope.service)}',
+                f'run_id={json.dumps(context.run_id)}',
+            ]
+            route_filter = f' | route={json.dumps(spec.scope.route)}' if spec.scope.route else ""
             start = int(datetime.fromisoformat(window.start).timestamp() * 1_000_000_000)
             end = int(datetime.fromisoformat(window.end).timestamp() * 1_000_000_000)
             response = _get_json(self.base_url, "/loki/api/v1/query_range", {
-                "query": f"{{{selector}}} | json | event=\"request\"",
+                "query": f"{selector} | {' | '.join(filters)} | json | event=\"request\"{route_filter}",
                 "start": str(start), "end": str(end),
                 "limit": str(spec.limit), "direction": "forward",
             })

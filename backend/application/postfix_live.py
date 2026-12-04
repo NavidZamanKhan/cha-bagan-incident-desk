@@ -107,7 +107,7 @@ class LivePostFixSource:
                     })
             if len(rows) < 10:
                 return None
-            totals: dict[str, int] = {}
+            totals: dict[str, float] = {}
             for metric in ("http_requests_total", "http_requests_errors_total"):
                 result = self.metrics.range(QuerySpec(metric, scope, window), context)
                 if (result.gap is not None or result.value is None
@@ -117,13 +117,16 @@ class LivePostFixSource:
                 if (series.name != metric or series.labels.get("run_id") != run.id
                         or len(series.points) != 1 or series.points[0].value is None):
                     return None
-                totals[metric] = int(series.points[0].value)
-                if totals[metric] != series.points[0].value:
+                totals[metric] = float(series.points[0].value)
+                if not 0 <= totals[metric] < 1_000_000:
                     return None
-            if (totals["http_requests_total"] != len(rows)
-                    or totals["http_requests_errors_total"] != sum(
-                        row["outcome"] == "error" for row in rows
-                    )):
+            observed_errors = sum(row["outcome"] == "error" for row in rows)
+            # Prometheus increase() extrapolates between scrapes; request logs
+            # retain exact individual observations. Bound the scrape error.
+            if (abs(totals["http_requests_total"] - len(rows)) > max(1, len(rows) * 0.1)
+                    or abs(totals["http_requests_errors_total"] - observed_errors)
+                    > max(1, observed_errors * 0.1)
+                    or totals["http_requests_errors_total"] > totals["http_requests_total"]):
                 return None
             counter_rows.append({"window": asdict(window), "totals": totals})
             samples.append(PostFixSample(window, tuple(rows)))
