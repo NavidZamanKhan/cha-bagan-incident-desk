@@ -1,0 +1,65 @@
+# Step 15: reuse the local PostgreSQL container and its private Docker network.
+# Start platform-postgres.compose.yml first, then this stack with the same password file.
+x-platform-app: &platform-app
+  build:
+    context: ..
+    dockerfile: infrastructure/Dockerfile.platform
+  image: cha-bagan-platform:step15
+  environment: &platform-environment
+    CHA_BAGAN_STORE_BACKEND: postgres
+    CHA_BAGAN_PG_HOST: platform-postgres
+    CHA_BAGAN_PG_PORT: "5432"
+    CHA_BAGAN_PG_PASSWORD_FILE: /run/secrets/postgres_password
+    CHA_BAGAN_PIPELINE_PROFILE: signals_real
+  volumes:
+    - type: bind
+      source: ${CHA_BAGAN_PG_PASSWORD_FILE:?Set the local password file path}
+      target: /run/secrets/postgres_password
+      read_only: true
+  networks: [platform-db]
+
+services:
+  api-1:
+    <<: *platform-app
+    restart: "no"
+
+  api-2:
+    <<: *platform-app
+    restart: "no"
+
+  worker:
+    <<: *platform-app
+    command: ["python", "-m", "backend.application.worker", "--worker-id", "step15-worker"]
+    restart: unless-stopped
+    environment:
+      <<: *platform-environment
+      CHA_BAGAN_SIM_PROVIDER_DB: /var/lib/cha-bagan/simulated.db
+    volumes:
+      - type: bind
+        source: ${CHA_BAGAN_PG_PASSWORD_FILE:?Set the local password file path}
+        target: /run/secrets/postgres_password
+        read_only: true
+      - worker-data:/var/lib/cha-bagan
+
+  haproxy:
+    image: haproxy:3.0-alpine
+    command: ["haproxy", "-f", "/usr/local/etc/haproxy/haproxy.cfg"]
+    ports:
+      - "127.0.0.1:18080:8080"
+    volumes:
+      - ./haproxy-platform.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
+    networks: [platform-db]
+    depends_on: [api-1, api-2]
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/readyz >/dev/null"]
+      interval: 2s
+      timeout: 2s
+      retries: 15
+
+volumes:
+  worker-data:
+
+networks:
+  platform-db:
+    external: true
+    name: cha-bagan-platform_default
