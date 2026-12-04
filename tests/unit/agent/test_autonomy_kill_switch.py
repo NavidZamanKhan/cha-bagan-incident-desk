@@ -544,21 +544,27 @@ def test_l2_approval_binding_trust_timeout_and_replay_protection() -> None:
         assert expected_code in (state.trajectory[0].error or "")
 
     # Approval replay protection: first L2 dispatch succeeds via IncidentCommand;
-    # replaying the same approval on step 1 is refused with APPROVAL_REPLAYED and zero 2nd call.
+    # replaying the same approval on a subsequent run is refused with APPROVAL_REPLAYED
+    # and zero second call.
     valid_cp = _checkpoint()
-    replies = [
-        _write_reply(idem="idem-first"),
-        _write_reply(idem="idem-replay"),
-    ]
+    stop_reply = RawModelReply(
+        raw_text=json.dumps({"action": "stop", "stop_reason": "completed", "evidence_refs": []}),
+        adapter="llm",
+        model="m",
+    )
     loop_replay, _, spy_replay, _ = _harness(
-        ScriptedReasoning(replies),
+        ScriptedReasoning([_write_reply(idem="idem-first"), stop_reply, _write_reply(idem="idem-replay")]),
         write_policy=enabled,
         trusted_approver_subjects=frozenset({"sre-alice"}),
     )
+    state_first = loop_replay.run(_obs(), replace(base_runtime, approval_checkpoint=valid_cp))
+    assert state_first.stop_reason == AgentStopReason.COMPLETED
+    assert len(spy_replay.calls) == 1
+    assert spy_replay.calls[0][3] == "idem-first"
+
     state_replay = loop_replay.run(_obs(), replace(base_runtime, approval_checkpoint=valid_cp))
     assert state_replay.stop_reason == AgentStopReason.GUARD_REFUSED
     assert len(spy_replay.calls) == 1
-    assert spy_replay.calls[0][3] == "idem-first"
     assert "APPROVAL_REPLAYED" in (state_replay.trajectory[-1].error or "")
 
     # Already-consumed digest in checkpoint is also refused immediately

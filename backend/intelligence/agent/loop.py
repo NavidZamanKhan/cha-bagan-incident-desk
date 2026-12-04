@@ -11,10 +11,12 @@ observations and evidence bundles unmodified for auditability.
 """
 
 from collections.abc import Callable
+from dataclasses import replace
 import json
 from typing import Any
 
 from backend.contracts import (
+    AgentBudget,
     AutonomyLevel,
     Clock,
     EvidenceBundle,
@@ -27,6 +29,12 @@ from backend.contracts import (
     canonical_payload_digest,
 )
 from backend.intelligence.agent.autonomy import AutonomyController
+from backend.intelligence.agent.budgets import (
+    BudgetTracker,
+    PlatformActionWindow,
+    compute_step_token_charge,
+    estimate_input_payload_chars,
+)
 from backend.intelligence.agent.config import AgentConfig
 from backend.intelligence.agent.guardrails import (
     AgentGuardrails,
@@ -206,6 +214,7 @@ class AgentLoop:
         guardrails: AgentGuardrails | None = None,
         autonomy_controller: AutonomyController | None = None,
         write_policy: WriteExecutionPolicy | None = None,
+        platform_action_window: PlatformActionWindow | None = None,
     ) -> None:
         resolved_policy = write_policy or tool_registry.write_policy
         if resolved_policy != tool_registry.write_policy:
@@ -228,6 +237,7 @@ class AgentLoop:
         self._write_policy = resolved_policy
         self._autonomy = resolved_autonomy
         self._guardrails = resolved_guardrails
+        self._platform_window = platform_action_window or PlatformActionWindow()
 
     @property
     def write_policy(self) -> WriteExecutionPolicy:
@@ -260,25 +270,6 @@ class AgentLoop:
                     names.append(tool_name)
         return tuple(names)
 
-    def _check_budget(
-        self,
-        usage: BudgetUsage,
-        elapsed_s: float,
-        *,
-        pending_tokens: int = 0,
-        pending_tool_call: bool = False,
-    ) -> AgentStopReason | None:
-        budgets = self._config.budgets
-        if elapsed_s >= budgets.max_wall_clock_seconds:
-            return AgentStopReason.TIMEOUT
-        if usage.steps >= budgets.max_agent_steps:
-            return AgentStopReason.BUDGET_EXHAUSTED
-        if usage.tokens + pending_tokens > budgets.max_tokens:
-            return AgentStopReason.BUDGET_EXHAUSTED
-        if pending_tool_call and usage.tool_calls >= budgets.max_tool_calls:
-            return AgentStopReason.BUDGET_EXHAUSTED
-        return None
-
     def _refresh_runtime(
         self,
         current: ToolRuntimeContext,
@@ -308,7 +299,11 @@ class AgentLoop:
         evidence_bundle: EvidenceBundle | None = None,
     ) -> AgentRunState:
         """Execute the bounded loop until stop, budget breach, or guardrail halt."""
-        start_mono = self._clock.monotonic_elapsed()
+        tracker = BudgetTracker(
+            self._config.budgets,
+            self._clock,
+            platform_window=self._platform_window,
+        )
         current_runtime = runtime
         obs = initial_observation
         history: list[str] = list(initial_history)
@@ -323,7 +318,7 @@ class AgentLoop:
         while True:
             step_index = state.usage.steps
             step_start_mono = self._clock.monotonic_elapsed()
-            elapsed_s = max(0.0, step_start_mono - start_mono)
+            elapsed_s = tracker.elapsed_seconds()
 
             # Keep original observation separate for audit digest; sanitize a copy for model input
             obs = ObservationDigest(
@@ -346,21 +341,21 @@ class AgentLoop:
             )
 
             # Checkpoint 1: Budget & timeout check BEFORE reasoning
-            pre_breach = self._check_budget(state.usage, elapsed_s)
-            if pre_breach is not None:
+            pre_check = tracker.check_pre_reasoning(state.usage)
+            if pre_check.exceeded and pre_check.stop_reason is not None:
                 step = build_trajectory_step(
                     run_id=obs.run_id,
                     incident_id=obs.incident_id,
                     step_index=step_index,
                     input_digest=input_digest,
-                    reasoning_summary=f"Halted before reasoning due to {pre_breach.value}.",
+                    reasoning_summary=f"Halted before reasoning due to {pre_check.stop_reason.value}.",
                     tool_name=None,
                     arguments=None,
                     result_ref=None,
-                    error=pre_breach.value.upper(),
-                    guard_trace=None,
+                    error=pre_check.detail or pre_check.stop_reason.value.upper(),
+                    guard_trace=pre_check.guard_trace,
                     duration_ms=0.0,
-                    stop_reason=pre_breach.value,
+                    stop_reason=pre_check.stop_reason.value,
                 )
                 return state.with_step(
                     step,
@@ -372,22 +367,40 @@ class AgentLoop:
                         actions_this_hour=state.usage.actions_this_hour,
                         plan_digests=state.usage.plan_digests,
                     ),
-                    stop_reason=pre_breach,
+                    stop_reason=pre_check.stop_reason,
                 )
 
             # Input Guardrail: Sanitize ALL model-facing untrusted data (observation + previous_results)
             input_guard = self._guardrails.prepare_inputs(obs, tuple(history))
             input_trace = input_guard.guard_trace
 
-            # Plan: Invoke injected Reasoning port with sanitized inputs only
+            # Propagate the remaining physical execution budget into EVERY reasoning request
+            remaining_s = tracker.remaining_wall_clock_seconds()
+            step_budget = AgentBudget(
+                max_agent_steps=self._config.budgets.max_agent_steps,
+                max_tool_calls=self._config.budgets.max_tool_calls,
+                max_tokens=self._config.budgets.max_tokens,
+                max_wall_clock_seconds=remaining_s,
+                max_identical_plans=self._config.budgets.max_identical_plans,
+                max_actions_per_hour=self._config.budgets.max_actions_per_hour,
+            )
+            existing_deadline = current_runtime.run_context.deadline_s
+            effective_deadline = (
+                min(float(existing_deadline), remaining_s)
+                if existing_deadline is not None
+                else remaining_s
+            )
+            step_context = replace(current_runtime.run_context, deadline_s=effective_deadline)
+
+            # Plan: Invoke injected Reasoning port with sanitized inputs and remaining budget
             allowed_tools = self._allowed_tools_for_runtime(current_runtime)
             try:
                 reply = self._reasoning.next_step(
                     input_guard.sanitized_observation,
                     allowed_tools,
-                    self._config.budgets,
+                    step_budget,
                     input_guard.sanitized_history,
-                    current_runtime.run_context,
+                    step_context,
                 )
             except Exception as exc:
                 now_mono = self._clock.monotonic_elapsed()
@@ -405,43 +418,54 @@ class AgentLoop:
                     duration_ms=(now_mono - step_start_mono) * 1000.0,
                     stop_reason=AgentStopReason.ESCALATION_REQUIRED.value,
                 )
-                new_usage = state.usage.with_step(wall_clock_seconds=max(0.0, now_mono - start_mono))
+                new_usage = state.usage.with_step(wall_clock_seconds=tracker.elapsed_seconds())
                 return state.with_step(step, new_usage, stop_reason=AgentStopReason.ESCALATION_REQUIRED)
 
             in_tok = reply.usage.input_tokens
             out_tok = reply.usage.output_tokens
-            step_tokens = (in_tok or 0) + (out_tok or 0)
+            input_chars = estimate_input_payload_chars(
+                input_guard.sanitized_observation.summary,
+                input_guard.sanitized_observation.gaps,
+                input_guard.sanitized_history,
+            )
+            charged_tokens, was_estimated, tok_err = compute_step_token_charge(
+                reply, input_chars_estimate=input_chars
+            )
+            step_tokens = charged_tokens or 0
+            if was_estimated and step_tokens > 0:
+                tracker.record_estimated_tokens(step_tokens)
+
             after_reason_mono = self._clock.monotonic_elapsed()
-            elapsed_after_reason = max(0.0, after_reason_mono - start_mono)
+            elapsed_after_reason = tracker.elapsed_seconds()
 
             # Checkpoint 2: Budget & timeout check IMMEDIATELY AFTER reasoning (before any tool)
-            post_reason_breach = self._check_budget(
+            post_check = tracker.check_post_reasoning(
                 state.usage,
-                elapsed_after_reason,
                 pending_tokens=step_tokens,
+                token_error=tok_err,
             )
-            if post_reason_breach is not None:
+            if post_check.exceeded and post_check.stop_reason is not None:
                 step = build_trajectory_step(
                     run_id=obs.run_id,
                     incident_id=obs.incident_id,
                     step_index=step_index,
                     input_digest=input_digest,
-                    reasoning_summary=f"Halted after reasoning due to {post_reason_breach.value}.",
+                    reasoning_summary=f"Halted after reasoning due to {post_check.stop_reason.value}.",
                     tool_name=None,
                     arguments=None,
                     result_ref=None,
-                    error=post_reason_breach.value.upper(),
-                    guard_trace=input_trace,
+                    error=post_check.detail or post_check.stop_reason.value.upper(),
+                    guard_trace=merge_guard_traces(input_trace, post_check.guard_trace),
                     duration_ms=(after_reason_mono - step_start_mono) * 1000.0,
                     input_tokens=in_tok,
                     output_tokens=out_tok,
-                    stop_reason=post_reason_breach.value,
+                    stop_reason=post_check.stop_reason.value,
                 )
                 new_usage = state.usage.with_step(
                     tokens_delta=step_tokens,
                     wall_clock_seconds=elapsed_after_reason,
                 )
-                return state.with_step(step, new_usage, stop_reason=post_reason_breach)
+                return state.with_step(step, new_usage, stop_reason=post_check.stop_reason)
 
             # Output, Tool & Policy Guardrails (single authoritative strict parser + schema/grounding/policy)
             parsed = self._guardrails.validate_reply(
@@ -478,41 +502,7 @@ class AgentLoop:
 
             proposal = parsed.proposal
             tool_cat = self._config.tools.category_of(proposal.tool_name)
-
-            # Identical-plan loop check before dispatch
-            plan_digest: str | None = None
-            if proposal.tool_name == "propose_plan":
-                plan_digest = canonical_payload_digest(
-                    {"tool_name": proposal.tool_name, "arguments": proposal.arguments}
-                )
-                if state.usage.identical_plan_count(plan_digest) + 1 >= self._config.budgets.max_identical_plans:
-                    msg = "Identical recovery plan proposed repeatedly; halting loop."
-                    gt = merge_guard_traces(
-                        input_trace,
-                        _guard_refusal("repeated_plan", "REPEATED_PLAN", msg),
-                    )
-                    step = build_trajectory_step(
-                        run_id=obs.run_id,
-                        incident_id=obs.incident_id,
-                        step_index=step_index,
-                        input_digest=input_digest,
-                        reasoning_summary=parsed.reasoning_summary,
-                        tool_name=proposal.tool_name,
-                        arguments=proposal.arguments,
-                        result_ref=None,
-                        error=msg,
-                        guard_trace=gt,
-                        duration_ms=(after_reason_mono - step_start_mono) * 1000.0,
-                        input_tokens=in_tok,
-                        output_tokens=out_tok,
-                        stop_reason=AgentStopReason.REPEATED_PLAN.value,
-                    )
-                    new_usage = state.usage.with_step(
-                        tokens_delta=step_tokens,
-                        wall_clock_seconds=elapsed_after_reason,
-                        plan_digest=plan_digest,
-                    )
-                    return state.with_step(step, new_usage, stop_reason=AgentStopReason.REPEATED_PLAN)
+            assert tool_cat is not None
 
             # Refresh trusted autonomy & kill-switch state IMMEDIATELY BEFORE tool dispatch
             refreshed_runtime, refresh_err = self._refresh_runtime(
@@ -543,7 +533,7 @@ class AgentLoop:
                 )
                 new_usage = state.usage.with_step(
                     tokens_delta=step_tokens,
-                    wall_clock_seconds=max(0.0, now_mono - start_mono),
+                    wall_clock_seconds=tracker.elapsed_seconds(),
                 )
                 return AgentRunState(
                     context=state.context,
@@ -589,7 +579,7 @@ class AgentLoop:
                 )
                 new_usage = state.usage.with_step(
                     tokens_delta=step_tokens,
-                    wall_clock_seconds=max(0.0, now_mono - start_mono),
+                    wall_clock_seconds=tracker.elapsed_seconds(),
                 )
                 return AgentRunState(
                     context=state.context,
@@ -630,7 +620,7 @@ class AgentLoop:
                 )
                 new_usage = state.usage.with_step(
                     tokens_delta=step_tokens,
-                    wall_clock_seconds=max(0.0, now_mono - start_mono),
+                    wall_clock_seconds=tracker.elapsed_seconds(),
                 )
                 return AgentRunState(
                     context=state.context,
@@ -642,43 +632,97 @@ class AgentLoop:
                     stop_reason=stop_reason,
                 )
 
-            # Checkpoint 3: Budget & timeout check IMMEDIATELY BEFORE tool dispatch
+            # Checkpoint 3: Budget, timeout, repeated-plan & hourly-quota check IMMEDIATELY BEFORE dispatch
             pre_dispatch_mono = self._clock.monotonic_elapsed()
-            elapsed_pre_dispatch = max(0.0, pre_dispatch_mono - start_mono)
-            pre_dispatch_breach = self._check_budget(
+            dispatch_check = tracker.check_pre_dispatch(
                 state.usage,
-                elapsed_pre_dispatch,
+                tool_name=proposal.tool_name,
+                category=tool_cat,
+                arguments=proposal.arguments,
                 pending_tokens=step_tokens,
-                pending_tool_call=True,
+                safety_snapshot=current_runtime.safety_snapshot,
             )
-            if pre_dispatch_breach is not None:
+            plan_digest = dispatch_check.plan_digest
+            if dispatch_check.exceeded and dispatch_check.stop_reason is not None:
                 step = build_trajectory_step(
                     run_id=obs.run_id,
                     incident_id=obs.incident_id,
                     step_index=step_index,
                     input_digest=input_digest,
-                    reasoning_summary=f"Halted before tool dispatch due to {pre_dispatch_breach.value}.",
+                    reasoning_summary=(
+                        parsed.reasoning_summary
+                        or f"Halted before tool dispatch due to {dispatch_check.stop_reason.value}."
+                    ),
                     tool_name=proposal.tool_name,
                     arguments=proposal.arguments,
                     result_ref=None,
-                    error=pre_dispatch_breach.value.upper(),
-                    guard_trace=input_trace,
+                    error=dispatch_check.detail or dispatch_check.stop_reason.value.upper(),
+                    guard_trace=merge_guard_traces(input_trace, dispatch_check.guard_trace),
                     duration_ms=(pre_dispatch_mono - step_start_mono) * 1000.0,
                     input_tokens=in_tok,
                     output_tokens=out_tok,
-                    stop_reason=pre_dispatch_breach.value,
+                    stop_reason=dispatch_check.stop_reason.value,
                 )
                 new_usage = state.usage.with_step(
                     tokens_delta=step_tokens,
-                    wall_clock_seconds=elapsed_pre_dispatch,
+                    wall_clock_seconds=tracker.elapsed_seconds(),
+                    plan_digest=plan_digest,
                 )
-                return state.with_step(step, new_usage, stop_reason=pre_dispatch_breach)
+                return state.with_step(step, new_usage, stop_reason=dispatch_check.stop_reason)
 
-            # Act: Dispatch strictly through A2 ToolRegistry
+            # Act: Dispatch strictly through A2/A7 ToolRegistry
             exec_res: ToolExecutionResult = self._registry.execute(proposal, current_runtime)
             end_mono = self._clock.monotonic_elapsed()
-            elapsed_end = max(0.0, end_mono - start_mono)
+            elapsed_end = tracker.elapsed_seconds()
 
+            # Reliability Guard: Never auto-retry ambiguous external effects without reconciliation
+            ambiguous_check = tracker.check_ambiguous_effect(
+                category=tool_cat,
+                outcome=exec_res.outcome,
+                error_code=exec_res.error_code,
+            )
+            if ambiguous_check is not None:
+                if proposal.arguments.get("dry_run") is not True:
+                    tracker.record_write_dispatch()
+                step = build_trajectory_step(
+                    run_id=obs.run_id,
+                    incident_id=obs.incident_id,
+                    step_index=step_index,
+                    input_digest=input_digest,
+                    reasoning_summary=parsed.reasoning_summary,
+                    tool_name=proposal.tool_name,
+                    arguments=proposal.arguments,
+                    result_ref=None,
+                    error=ambiguous_check.detail,
+                    guard_trace=merge_guard_traces(
+                        input_trace,
+                        rechecked.guard_trace,
+                        exec_res.guard_trace,
+                        ambiguous_check.guard_trace,
+                    ),
+                    duration_ms=(end_mono - step_start_mono) * 1000.0,
+                    input_tokens=in_tok,
+                    output_tokens=out_tok,
+                    stop_reason=AgentStopReason.ESCALATION_REQUIRED.value,
+                )
+                new_usage = state.usage.with_step(
+                    tool_calls_delta=1,
+                    tokens_delta=step_tokens,
+                    wall_clock_seconds=elapsed_end,
+                    actions_delta=0 if proposal.arguments.get("dry_run") is True else 1,
+                    plan_digest=plan_digest,
+                )
+                return AgentRunState(
+                    context=state.context,
+                    incident_id=state.incident_id,
+                    autonomy_level=current_runtime.autonomy_level,
+                    kill_switch_active=is_killed,
+                    usage=new_usage,
+                    trajectory=state.trajectory + (step,),
+                    stop_reason=AgentStopReason.ESCALATION_REQUIRED,
+                )
+
+            actions_delta = 0
             if exec_res.ok:
                 result_status = "ok"
                 result_ref = (
@@ -687,6 +731,9 @@ class AgentLoop:
                     else f"tool:{proposal.tool_name}:step-{step_index}"
                 )
                 error_text = None
+                if tool_cat == ToolCategory.WRITE and proposal.arguments.get("dry_run") is not True:
+                    tracker.record_write_dispatch()
+                    actions_delta = 1
             elif exec_res.error_code in _REFUSAL_ERROR_CODES:
                 result_status = "refused"
                 result_ref = None
@@ -743,6 +790,7 @@ class AgentLoop:
                 tool_calls_delta=1,
                 tokens_delta=step_tokens,
                 wall_clock_seconds=elapsed_end,
+                actions_delta=actions_delta,
                 plan_digest=plan_digest,
             )
             if terminal_stop is not None:
