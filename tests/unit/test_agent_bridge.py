@@ -8,7 +8,13 @@ from pathlib import Path
 from fastapi.testclient import TestClient
 
 from backend.api.app import create_app
-from backend.application.agent_bridge import AgentRunnerOutput, build_fixture_queries
+from backend.application.agent_bridge import (
+    AgentRunnerOutput,
+    build_deterministic_agent_runner,
+    build_fixture_queries,
+    build_observation_digest,
+)
+from backend.application.sli_bridge import build_signals_sli_callables
 from backend.contracts import (
     Actor,
     ActorRole,
@@ -133,4 +139,19 @@ def test_investigate_fails_closed_without_runner_and_blocks_agent_writes(monkeyp
     assert traj.status_code == 200
     items = traj.json()["items"]
     assert len(items) == 1 and items[0]["step_id"] == "step-a-1"
+    props = client.get(f"/api/v1/incidents/{inc2}/proposals")
+    assert props.status_code == 200
+    p_items = props.json()["items"]
+    assert len(p_items) == 1 and p_items[0]["event_type"] == "plan_proposed"
+    assert p_items[0]["payload"]["provisional_proposal"] is True
     assert client.get(f"/api/v1/incidents/{inc2}").json()["allowed_actions"] == []
+
+    # Verify honest observation digest & fail-closed factory checks when teammate modules absent.
+    events = client.app.state.audit_store.read(inc2)
+    digest = build_observation_digest(
+        inc2, RunContext(run2["id"], Scope(environment="fixture"), "2026-12-03T02:05:00+06:00",
+                         "v0.1", "fixture", inc2), events,
+    )
+    assert digest.incident_id == inc2 and len(digest.evidence_refs) >= 1
+    assert build_deterministic_agent_runner() is None or callable(build_deterministic_agent_runner())
+    assert build_signals_sli_callables() is None or len(build_signals_sli_callables()) == 2

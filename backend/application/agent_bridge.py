@@ -7,7 +7,8 @@ duplicating the agent or allowing proposals to bypass `PlatformIncidentCommand`.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+import importlib
+from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass
 from typing import Any
 
@@ -25,12 +26,14 @@ from backend.contracts import (
     Clock,
     CommandRequest,
     DataQuality,
+    EventEnvelope,
     ExemplarSet,
     FilterSpec,
     Gap,
     LogRecord,
     MetricPoint,
     MetricSeries,
+    ObservationDigest,
     Page,
     Queries,
     QuerySpec,
@@ -41,6 +44,7 @@ from backend.contracts import (
     SimulationClock,
     SourceReceipt,
     SpanRecord,
+    SystemClock,
     TimeWindow,
     TraceGraph,
     TraceRef,
@@ -309,6 +313,133 @@ AgentRunnerFn = Callable[
     [str, RunContext, Queries, PlatformIncidentCommand, Clock, AgentBudget, AutonomyLevel, bool],
     AgentRunnerOutput,
 ]
+
+
+def build_observation_digest(
+    incident_id: str,
+    run_context: RunContext,
+    events: tuple[EventEnvelope, ...],
+) -> ObservationDigest:
+    """Build an honest ObservationDigest solely from persisted events and evidence refs."""
+    evidence: list[str] = []
+    gaps: list[str] = []
+    seen_ev: set[str] = set()
+    for ev in events:
+        for ref in ev.evidence_refs:
+            if ref not in seen_ev:
+                seen_ev.add(ref)
+                evidence.append(ref)
+        reason = ev.payload.get("termination_reason") or ev.payload.get("reason")
+        if isinstance(reason, str) and reason and reason not in gaps:
+            gaps.append(reason)
+    if not gaps:
+        gaps.extend(("CORRELATE_UNAVAILABLE", "ATTRIBUTE_UNAVAILABLE"))
+    summary = (
+        f"Provisional replay intake for {incident_id} "
+        f"({len(evidence)} evidence refs persisted; read-only investigation)."
+    )
+    return ObservationDigest(
+        run_id=run_context.run_id,
+        incident_id=incident_id,
+        step_index=0,
+        summary=summary,
+        evidence_refs=tuple(evidence),
+        gaps=tuple(gaps),
+    )
+
+
+def build_deterministic_agent_runner(
+    config_override: Mapping[str, Any] | None = None,
+) -> AgentRunnerFn | None:
+    """Wire Navid's A1-A4 AgentLoop + RulesReasoningAdapter when present; fail closed otherwise."""
+    try:
+        agent_mod = importlib.import_module("backend.intelligence.agent")
+        loop_mod = importlib.import_module("backend.intelligence.agent.loop")
+        rules_mod = importlib.import_module("backend.adapters.reasoning.rules_adapter")
+        agent_loop_cls = loop_mod.AgentLoop
+        rules_adapter_cls = rules_mod.RulesReasoningAdapter
+        deps_cls = agent_mod.AgentDependencies
+        registry_cls = agent_mod.ToolRegistry
+        runtime_ctx_cls = agent_mod.ToolRuntimeContext
+        load_config_fn = agent_mod.load_agent_config
+    except (ImportError, AttributeError):
+        return None
+
+    default_cfg_map: dict[str, Any] = {
+        "reasoning": {"adapter": "rules"},
+        "autonomy": {"default": "L1", "kill_switch": False},
+        "tools": {
+            "read": ["query_metrics", "query_logs", "query_traces", "list_changes"],
+            "propose": ["propose_attribution", "propose_plan", "ask_operator"],
+            "write": [],  # Real remediation remains strictly disabled in Step 12A.
+        },
+    }
+    config = load_config_fn(dict(config_override) if config_override is not None else default_cfg_map)
+
+    def _run(
+        incident_id: str,
+        run_context: RunContext,
+        queries: Queries,
+        cmd_service: PlatformIncidentCommand,
+        _clock: Clock,
+        _budget: AgentBudget,
+        autonomy_level: AutonomyLevel,
+        kill_switch_active: bool,
+    ) -> AgentRunnerOutput:
+        phys_clock = SystemClock()
+        agent_actor = Actor(subject="agent-local", role=ActorRole.AGENT)
+        deps = deps_cls(
+            queries=queries,
+            incident_command=cmd_service,
+            clock=phys_clock,
+            agent_actor=agent_actor,
+        )
+        registry = registry_cls(config, deps)
+        reasoning = rules_adapter_cls()
+        loop = agent_loop_cls(config, reasoning, registry, phys_clock)
+
+        events = cmd_service.store.read(incident_id)
+        obs = build_observation_digest(incident_id, run_context, events)
+        current_ver = events[-1].stream_version if events else None
+
+        def _refresh_runtime():
+            ks = cmd_service.ledger.get_kill_state()
+            view = cmd_service.store.load_projection(incident_id)
+            return runtime_ctx_cls(
+                run_context=run_context,
+                incident_id=incident_id,
+                autonomy_level=cmd_service.ledger.get_autonomy_level(incident_id),
+                kill_switch_active=bool(ks.get("kill_enabled", True)),
+                expected_version=view.version if view is not None else None,
+            )
+
+        initial_runtime = runtime_ctx_cls(
+            run_context=run_context,
+            incident_id=incident_id,
+            autonomy_level=autonomy_level,
+            kill_switch_active=kill_switch_active,
+            expected_version=current_ver,
+        )
+        state = loop.run(obs, initial_runtime, runtime_refresher=_refresh_runtime)
+        usage = state.usage
+        proposal_refs = tuple(
+            step.result_ref for step in state.trajectory
+            if step.result_ref and str(step.result_ref).startswith("proposal:")
+        )
+        return AgentRunnerOutput(
+            trajectory=tuple(state.trajectory),
+            stop_reason=state.stop_reason.value if state.stop_reason else "completed",
+            budget_used={
+                "steps": usage.steps,
+                "tool_calls": usage.tool_calls,
+                "tokens": usage.tokens,
+                "wall_clock_seconds": usage.wall_clock_seconds,
+                "actions_this_hour": usage.actions_this_hour,
+            },
+            proposal_refs=proposal_refs,
+        )
+
+    return _run
 
 
 class AgentInvestigationService:

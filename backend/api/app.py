@@ -27,11 +27,13 @@ from backend.adapters.persistence.memory import MemoryAuditStore
 from backend.application.agent_bridge import (
     AgentInvestigationService,
     AgentRunnerFn,
+    build_deterministic_agent_runner,
     build_fixture_queries,
 )
 from backend.application.commands import PlatformIncidentCommand
 from backend.application.intake import ReplayIntake, project_incident, run_from_event
 from backend.application.pipeline import PipelineComponents, PipelineOrchestrator, pipeline_progress
+from backend.application.sli_bridge import build_signals_sli_callables
 from backend.contracts import (
     Actor,
     ActorRole,
@@ -172,8 +174,11 @@ def create_app(
     app.state.store_mode = "postgres" if backend == "postgres" else "non-durable-memory"
     app.state.auth_ledger = (PostgresAuthorization() if backend == "postgres"
                              else MemoryAuthorization(audit_store))
+    resolved_agent_runner = (
+        agent_runner if agent_runner is not None else build_deterministic_agent_runner()
+    )
     effective_subjects = (
-        trusted_subjects | frozenset({"agent-local"}) if agent_runner is not None
+        trusted_subjects | frozenset({"agent-local"}) if resolved_agent_runner is not None
         else trusted_subjects
     )
     app.state.command_service = PlatformIncidentCommand(
@@ -184,7 +189,7 @@ def create_app(
     app.state.agent_service = AgentInvestigationService(
         app.state.command_service,
         app.state.auth_ledger,
-        agent_runner=agent_runner,
+        agent_runner=resolved_agent_runner,
         agent_actor=Actor("agent-local", ActorRole.AGENT),
     )
 
@@ -235,12 +240,22 @@ def create_app(
         "traces": InMemoryTraceQuery(), "changes": InMemoryChangeEvent(),
     }
     doubles = app.state.query_doubles
-    profiles = pipeline_profiles or {
+    default_profiles: dict[str, PipelineComponents] = {
         "contract_double": PipelineComponents(
             queries=Queries(doubles["metrics"], doubles["logs"], doubles["traces"],
                             doubles["changes"]),
         ),
     }
+    signals_sli = build_signals_sli_callables()
+    if signals_sli is not None:
+        default_profiles["signals_real"] = PipelineComponents(
+            queries=Queries(doubles["metrics"], doubles["logs"], doubles["traces"],
+                            doubles["changes"]),
+            normalize_requests=signals_sli[0],
+            evaluate_sli=signals_sli[1],
+            simulated_stages=frozenset(),
+        )
+    profiles = pipeline_profiles or default_profiles
     selected_profile = os.getenv("CHA_BAGAN_PIPELINE_PROFILE", "contract_double")
     if selected_profile not in profiles:
         raise ValueError(f"Unknown pipeline profile: {selected_profile}")
@@ -363,6 +378,24 @@ def create_app(
             for e in events if e.event_type is EventType.AGENT_STEP_RECORDED
         ]
         return {"items": jsonable_encoder(steps), "next_cursor": None}
+
+    @app.get("/api/v1/incidents/{incident_id}/proposals")
+    def proposals(incident_id: str, store: Store):
+        events = store.read(incident_id)
+        if not events:
+            raise HTTPException(404, "Incident not found")
+        proposal_types = (
+            EventType.PLAN_PROPOSED,
+            EventType.CAUSE_ATTRIBUTED,
+            EventType.APPROVAL_REQUESTED,
+        )
+        items = [
+            {"event_id": e.event_id, "event_type": e.event_type.value,
+             "stream_version": e.stream_version, "recorded_at": e.recorded_at,
+             "actor": jsonable_encoder(e.actor), "payload": e.payload}
+            for e in events if e.event_type in proposal_types
+        ]
+        return {"items": jsonable_encoder(items), "next_cursor": None}
 
     @app.post("/api/v1/incidents/{incident_id}/investigate")
     def investigate(incident_id: str, store: Store):
