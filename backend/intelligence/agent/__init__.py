@@ -49,6 +49,15 @@ from backend.intelligence.agent.guardrails import (
     sanitize_untrusted_text,
     strict_parse_json_object,
 )
+from backend.intelligence.agent.learning import (
+    CalibrationMetrics,
+    LabelledRunOutcome,
+    PrecedentMatch,
+    active_corrections,
+    build_feature_signature,
+    compute_calibration,
+    match_precedents,
+)
 from backend.intelligence.agent.loop import (
     AgentLoop,
     ParsedModelReply,
@@ -61,6 +70,10 @@ from backend.intelligence.agent.models import (
     BudgetUsage,
     ToolCategory,
     WriteExecutionPolicy,
+)
+from backend.intelligence.agent.pir import (
+    UngroundedCitationError,
+    generate_post_incident_review,
 )
 from backend.intelligence.agent.ports import (
     AgentDependencies,
@@ -103,6 +116,7 @@ __all__ = [
     "BudgetCheckResult",
     "BudgetTracker",
     "BudgetUsage",
+    "CalibrationMetrics",
     "DEFAULT_MAX_CLOCK_SKEW_SECONDS",
     "DEFAULT_MAX_SNAPSHOT_AGE_SECONDS",
     "DEFAULT_TOOL_SPECS",
@@ -112,10 +126,12 @@ __all__ = [
     "HUMAN_APPROVER_ROLES",
     "InjectionFinding",
     "InputGuardResult",
+    "LabelledRunOutcome",
     "LlmSettings",
     "MAX_RAW_REPLY_BYTES",
     "ParsedModelReply",
     "PlatformActionWindow",
+    "PrecedentMatch",
     "REDACTED",
     "RESERVED_ARGUMENT_KEYS",
     "ReasoningSettings",
@@ -127,9 +143,13 @@ __all__ = [
     "ToolRuntimeContext",
     "UNTRUSTED_DATA_CLOSE",
     "UNTRUSTED_DATA_OPEN",
+    "UngroundedCitationError",
     "VALID_REASONING_ADAPTERS",
     "WriteExecutionPolicy",
+    "active_corrections",
+    "build_feature_signature",
     "build_trajectory_step",
+    "compute_calibration",
     "compute_plan_digest",
     "compute_step_token_charge",
     "compute_write_action_digest",
@@ -137,7 +157,9 @@ __all__ = [
     "detect_prompt_injection",
     "estimate_conservative_tokens",
     "estimate_input_payload_chars",
+    "generate_post_incident_review",
     "load_agent_config",
+    "match_precedents",
     "merge_guard_traces",
     "parse_model_reply",
     "redact_arguments",
