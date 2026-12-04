@@ -23,6 +23,7 @@ from backend.contracts import (
 
 _HUMAN = {ActorRole.SRE_ON_CALL, ActorRole.SRE_LEAD, ActorRole.MESH_OWNER,
           ActorRole.SERVICE_OWNER}
+_SRE = {ActorRole.SRE_ON_CALL, ActorRole.SRE_LEAD}
 _AGENT_SAFE_COMMANDS = frozenset({
     "propose_attribution",
     "propose_plan",
@@ -80,14 +81,21 @@ class PlatformIncidentCommand:
             return Outcome(f"cmd-{uuid4()}", ReceiptStatus.REFUSED,
                            error="INVALID_FIELD", detail="Version and key required")
         if kind == "kill":
-            if "enabled" not in command.payload:
+            enabled = command.payload.get("enabled")
+            if not isinstance(enabled, bool):
                 return Outcome(f"cmd-{uuid4()}", ReceiptStatus.REFUSED, error="INVALID_FIELD")
-            return self.ledger.kill(actor, bool(command.payload["enabled"]),
+            if not enabled and actor.role is not ActorRole.SRE_LEAD:
+                return Outcome(f"cmd-{uuid4()}", ReceiptStatus.REFUSED,
+                               error="FORBIDDEN", detail="SRE lead required to clear kill")
+            return self.ledger.kill(actor, enabled,
                                     expected_version, idempotency_key,
                                     command.payload.get("rationale", ""))
         if kind == "decision":
             if command.payload.get("decision") not in {"approve", "reject", "edit", "correct"}:
                 return Outcome(f"cmd-{uuid4()}", ReceiptStatus.REFUSED, error="INVALID_FIELD")
+            if command.payload.get("decision") != "correct" and actor.role not in _SRE:
+                return Outcome(f"cmd-{uuid4()}", ReceiptStatus.REFUSED,
+                               error="FORBIDDEN", detail="SRE role required for decision")
             if not command.payload.get("action_digest") or not command.payload.get("plan_version"):
                 return Outcome(f"cmd-{uuid4()}", ReceiptStatus.REFUSED, error="INVALID_FIELD")
             return self.ledger.decision(command, actor, expected_version, idempotency_key)
@@ -102,8 +110,14 @@ class PlatformIncidentCommand:
         if kind == "record_verification":
             return self.ledger.record_verification(command, actor, expected_version, idempotency_key)
         if kind == "close_incident":
+            if actor.role not in _SRE:
+                return Outcome(f"cmd-{uuid4()}", ReceiptStatus.REFUSED,
+                               error="FORBIDDEN", detail="SRE role required for closure")
             return self.ledger.close_incident(command, actor, expected_version, idempotency_key)
         if kind == "reserve_action":
+            if actor.role not in _SRE:
+                return Outcome(f"cmd-{uuid4()}", ReceiptStatus.REFUSED,
+                               error="FORBIDDEN", detail="SRE role required for remediation")
             guard: GuardTrace | None = None
             snapshot: SafetySnapshot | None = None
             authoritative = False
