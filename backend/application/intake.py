@@ -19,6 +19,7 @@ from backend.contracts import (
     EventType,
     HumanDecisionState,
     IdempotencyConflictError,
+    ImpactSummary,
     IncidentView,
     LifecycleState,
     ProcessingStatus,
@@ -72,7 +73,14 @@ def project_incident(events: tuple[EventEnvelope, ...]) -> IncidentView:
     sli_refs: tuple[str, ...] = ()
     budget: ErrorBudget | None = None
     sli_integrated = False
+    severity = Severity.UNATTRIBUTED
+    impact = None
+    severity_reason = None
     for event in events[1:]:
+        if event.event_type is EventType.SEVERITY_CHANGED and not event.payload.get("simulated"):
+            severity = Severity(event.payload["severity"])
+            severity_reason = str(event.payload["severity_reason"])
+            impact = ImpactSummary(**event.payload["impact"])
         if "lifecycle" in event.payload:
             lifecycle = LifecycleState(event.payload["lifecycle"])
         if event.event_type is EventType.INDICATOR_COMPUTED and not event.payload.get("simulated"):
@@ -138,10 +146,10 @@ def project_incident(events: tuple[EventEnvelope, ...]) -> IncidentView:
         lifecycle=lifecycle,
         processing=ProcessingStatus.DEGRADED,
         decision=decision,
-        severity=Severity.UNATTRIBUTED,
-        severity_reason=sev_reason,
+        severity=severity,
+        severity_reason=severity_reason or sev_reason,
         scope=Scope(environment="fixture-replay", service=first.payload.get("service")),
-        impact=None,
+        impact=impact,
         sli_refs=sli_refs,
         verification=verification,
         budget=budget,

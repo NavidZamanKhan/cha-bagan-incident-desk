@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from typing import Any, Literal
 from uuid import uuid4
 
@@ -11,6 +11,7 @@ from backend.contracts import (
     Actor,
     ActorRole,
     Anomaly,
+    ApprovalState,
     AttributeFn,
     Attribution,
     AttributionDecision,
@@ -23,12 +24,17 @@ from backend.contracts import (
     EventEnvelope,
     EventType,
     EvidenceBundle,
+    ImpactAssessment,
+    MeasureImpactFn,
     NormalizeRequestsFn,
+    PlanRecoveryFn,
     Precedents,
     Queries,
+    RecoveryPlan,
     RequestObservation,
     Run,
     RunContext,
+    SafetySnapshot,
     SimulationClock,
     SliEvaluation,
     StaleVersionError,
@@ -49,6 +55,8 @@ class PipelineComponents:
     evaluate_sli: EvaluateSliFn | None = None
     correlate: CorrelateFn | None = None
     attribute: AttributeFn | None = None
+    measure_impact: MeasureImpactFn | None = None
+    plan_recovery: PlanRecoveryFn | None = None
 
 
 def pipeline_progress(events: tuple[EventEnvelope, ...]) -> dict:
@@ -180,6 +188,7 @@ class PipelineOrchestrator:
         evidence_refs: tuple[str, ...] = (),
         source: str | None = None,
         summary: dict | None = None,
+        details: dict | None = None,
     ) -> None:
         scope = f"pipeline:{incident_id}"
         key = f"{run.config_version}:{self.components.mode}:{stage}"
@@ -202,7 +211,7 @@ class PipelineOrchestrator:
                 payload={"stage": stage, "stage_status": status,
                          "source": stage_source, "simulated": stage_source == "simulated",
                          "reason": reason, "gaps": list(gaps), "summary": summary or {},
-                         "trace_id": current_trace_id()},
+                         "trace_id": current_trace_id(), **(details or {})},
                 evidence_refs=evidence_refs if stage_source != "simulated" else (),
             )
             reservation = CommandReservation(
@@ -223,6 +232,7 @@ class PipelineOrchestrator:
         observations: tuple[RequestObservation, ...] | None = None,
         changes: tuple[ChangeRecord, ...] = (),
         source_rows: tuple[dict[str, Any], ...] | None = None,
+        safety_snapshot: SafetySnapshot | None = None,
     ) -> dict:
         intake = self.store.read(incident_id)
         if not intake or intake[0].run_id != run.id:
@@ -334,6 +344,34 @@ class PipelineOrchestrator:
                      gaps=gaps, evidence_refs=tuple(item.id for item in bundle.evidence),
                      source="simulated" if simulated_output else "integrated",
                      summary={"bundle_id": bundle.id, "evidence_count": len(bundle.evidence)})
+        evidence_refs = tuple(item.id for item in bundle.evidence)
+        impact: ImpactAssessment | None = None
+        impact_gap: str | None = None
+        if simulated_output or not bundle.evidence or gaps:
+            impact_gap = "EVIDENCE_INSUFFICIENT"
+        elif self.components.measure_impact is None:
+            impact_gap = "IMPACT_ENGINE_UNAVAILABLE"
+        else:
+            try:
+                impact = self.components.measure_impact(
+                    bundle.affected_routes, observations, sli, context,
+                )
+                if not isinstance(impact, ImpactAssessment):
+                    raise TypeError("Impact engine returned incompatible result")
+                self._record(
+                    incident_id, run, "impact", EventType.SEVERITY_CHANGED, "complete",
+                    evidence_refs=evidence_refs,
+                    details={"severity": impact.severity.value,
+                             "severity_reason": impact.severity_reason,
+                             "impact": asdict(impact.impact),
+                             "affected_routes": list(impact.affected_routes),
+                             "sli_ref": sli.id, "bundle_id": bundle.id},
+                )
+            except Exception as exc:  # noqa: BLE001 - injected stage may raise any exception
+                impact_gap = f"STAGE_ERROR:{type(exc).__name__}"
+        if impact_gap:
+            self._record(incident_id, run, "impact", EventType.STAGE_STOPPED,
+                         "stopped", reason=impact_gap, gaps=(impact_gap,))
         if self.components.attribute is None:
             self._record(incident_id, run, "attribute", EventType.STAGE_STOPPED,
                          "stopped", reason="ATTRIBUTOR_UNAVAILABLE",
@@ -367,6 +405,53 @@ class PipelineOrchestrator:
                          reason=attribution.decision.value,
                          summary={"attribution_id": attribution.id,
                                   "decision": attribution.decision.value})
-        self._record(incident_id, run, "decide", EventType.STAGE_STOPPED, "stopped",
-                     reason="AUTHORIZATION_NOT_IMPLEMENTED")
+        plan_gap = "AUTHORIZATION_NOT_IMPLEMENTED"
+        if simulated_output or not bundle.evidence or gaps:
+            plan_gap = "EVIDENCE_INSUFFICIENT"
+        elif attribution.decision is not AttributionDecision.CONFIRMED:
+            plan_gap = "ATTRIBUTION_UNCONFIRMED"
+        elif impact is None:
+            plan_gap = impact_gap or "IMPACT_ENGINE_UNAVAILABLE"
+        elif self.components.plan_recovery is None:
+            plan_gap = "RECOVERY_PLANNER_UNAVAILABLE"
+        elif safety_snapshot is None or safety_snapshot.incident_id != incident_id:
+            plan_gap = "SAFETY_SNAPSHOT_UNAVAILABLE"
+        elif any(event.event_type is EventType.PLAN_PROPOSED
+                 for event in self.store.read(incident_id)):
+            plan_gap = "PLAN_ALREADY_PROPOSED"
+        else:
+            try:
+                plan: RecoveryPlan = self.components.plan_recovery(
+                    attribution, impact, self.slo_policy, safety_snapshot,
+                )
+                if (not isinstance(plan, RecoveryPlan) or plan.incident_id != incident_id
+                        or plan.version < 1 or plan.approval_state is not ApprovalState.PENDING
+                        or not plan.actions):
+                    raise ValueError("Planner returned incompatible or non-pending plan")
+                known_refs = set(evidence_refs) | set(intake[0].evidence_refs)
+                if any(not action.digest or not set(action.evidence_refs) <= known_refs
+                       for action in plan.actions):
+                    raise ValueError("Plan action digest or evidence references invalid")
+                actions = [asdict(action) for action in plan.actions]
+                plan_refs = tuple(dict.fromkeys((*evidence_refs, *(
+                    ref for action in plan.actions for ref in action.evidence_refs))))
+                self._record(
+                    incident_id, run, "decide", EventType.PLAN_PROPOSED, "complete",
+                    evidence_refs=plan_refs,
+                    details={"plan_id": plan.plan_id, "plan_version": plan.version,
+                             "plan": asdict(plan), "actions": actions,
+                             "action_digest": canonical_payload_digest(actions),
+                             "attribution_id": attribution.id,
+                             "provisional_proposal": True, "human_approved": False,
+                             "external_execution": False},
+                )
+            except Exception as exc:  # noqa: BLE001 - injected stage may raise any exception
+                plan_gap = f"STAGE_ERROR:{type(exc).__name__}"
+        if plan_gap != "AUTHORIZATION_NOT_IMPLEMENTED":
+            self._record(incident_id, run, "decide", EventType.STAGE_STOPPED, "stopped",
+                         reason=plan_gap, gaps=(plan_gap,))
+        elif not any(event.event_type is EventType.PLAN_PROPOSED
+                     for event in self.store.read(incident_id)):
+            self._record(incident_id, run, "decide", EventType.STAGE_STOPPED, "stopped",
+                         reason=plan_gap)
         return pipeline_progress(self.store.read(incident_id))
