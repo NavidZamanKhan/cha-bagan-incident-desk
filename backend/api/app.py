@@ -34,6 +34,7 @@ from backend.application.commands import PlatformIncidentCommand
 from backend.application.intake import ReplayIntake, project_incident, run_from_event
 from backend.application.pipeline import PipelineComponents, PipelineOrchestrator, pipeline_progress
 from backend.application.sli_bridge import build_signals_sli_callables
+from backend.application.verification import HoldPolicy, RecoveryVerificationService
 from backend.contracts import (
     Actor,
     ActorRole,
@@ -41,11 +42,13 @@ from backend.contracts import (
     ClockMode,
     CommandRequest,
     DataQuality,
+    EffectReceipt,
     ErrorCode,
     EventType,
     EvidenceKind,
     EvidenceRef,
     IdempotencyConflictError,
+    IncidentClosure,
     InMemoryChangeEvent,
     InMemoryLogQuery,
     InMemoryMetricsQuery,
@@ -59,8 +62,12 @@ from backend.contracts import (
     RunReading,
     RunStatus,
     Scope,
+    SliEvaluation,
+    SliMethod,
     StaleVersionError,
+    SyncObservation,
     TimeWindow,
+    VerifyRecoveryFn,
     canonical_payload_digest,
 )
 
@@ -110,6 +117,50 @@ class ControlRequest(BaseModel):
 class TransitionRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     lifecycle: LifecycleState
+    rationale: str = ""
+
+
+class SliSampleInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    id: str
+    window_start: str
+    window_end: str
+    good: int | None = None
+    bad: int | None = None
+    total: int | None = None
+    objective: float = 0.999
+    coverage: float | None = 1.0
+
+
+class SyncInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    target: str
+    desired_sha: str
+    applied_sha: str | None = None
+    synced: bool | None = None
+    observed_at: str | None = None
+    detail: str | None = None
+
+
+class VerificationRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    action_ref: str = Field(min_length=1)
+    target: str = "unknown"
+    provider_ref: str | None = None
+    sync_observation: SyncInput | None = None
+    post_effect_sli: list[SliSampleInput] = Field(default_factory=list)
+    min_intervals: int | None = None
+    min_hold_seconds: int | None = None
+    min_coverage: float | None = None
+    require_sync: bool | None = None
+
+
+class ClosureRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    verified_ref: str = Field(min_length=1)
+    rationale: str = Field(min_length=1)
+    config_version: str = Field(default="contract-v0.1", min_length=1)
+    incident_budget: dict | None = None
 
 
 class ActionRequest(BaseModel):
@@ -153,6 +204,8 @@ def create_app(
     actor_provider: Callable[[Request], Actor | None] | None = None,
     trusted_subjects: frozenset[str] = frozenset(),
     agent_runner: AgentRunnerFn | None = None,
+    verify_recovery: VerifyRecoveryFn | None = None,
+    hold_policy: HoldPolicy | None = None,
 ) -> FastAPI:
     configured_pg = "CHA_BAGAN_PG_PASSWORD_FILE" in os.environ
     backend = os.getenv("CHA_BAGAN_STORE_BACKEND") or ("postgres" if configured_pg else "memory")
@@ -191,6 +244,11 @@ def create_app(
         app.state.auth_ledger,
         agent_runner=resolved_agent_runner,
         agent_actor=Actor("agent-local", ActorRole.AGENT),
+    )
+    app.state.verification_service = RecoveryVerificationService(
+        app.state.command_service,
+        verify_recovery=verify_recovery,
+        default_hold_policy=hold_policy,
     )
 
     def error_response(status: int, code: ErrorCode | str, message: str, detail: str):
@@ -499,9 +557,115 @@ def create_app(
                    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key")):
         actor = trusted_actor(request)
         command = CommandRequest("transition", incident_id, None,
-                                 payload={"lifecycle": body.lifecycle.value})
+                                 payload={"lifecycle": body.lifecycle.value,
+                                          "rationale": body.rationale})
         return command_response(app.state.command_service.handle(
             command, actor, if_match, idempotency_key or ""))
+
+    @app.post("/api/v1/incidents/{incident_id}/verification")
+    def request_verification(
+        incident_id: str,
+        body: VerificationRequest,
+        request: Request,
+        store: Store,
+        if_match: int | None = Header(default=None, alias="If-Match"),
+        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    ):
+        actor = trusted_actor(request)
+        events = store.read(incident_id)
+        if not events:
+            raise HTTPException(404, "Incident not found")
+        expected = if_match if if_match is not None else events[-1].stream_version
+        key = idempotency_key or f"verify-{uuid4()}"
+        receipt = EffectReceipt(
+            command_id=f"ver-cmd-{incident_id}",
+            status=ReceiptStatus.APPLIED,
+            effect_key=body.action_ref,
+            target=body.target,
+            provider_ref=body.provider_ref,
+        )
+        sync_obs = (
+            SyncObservation(
+                target=body.sync_observation.target,
+                desired_sha=body.sync_observation.desired_sha,
+                applied_sha=body.sync_observation.applied_sha,
+                synced=body.sync_observation.synced,
+                observed_at=body.sync_observation.observed_at or datetime.now(UTC).isoformat(),
+                detail=body.sync_observation.detail,
+            )
+            if body.sync_observation is not None else None
+        )
+        samples = tuple(
+            SliEvaluation(
+                id=item.id,
+                scope=Scope(environment="post-effect", service=body.target),
+                objective=item.objective,
+                method=SliMethod.OCCURRENCES,
+                window=TimeWindow(item.window_start, item.window_end),
+                good=item.good,
+                bad=item.bad,
+                total=item.total,
+                unit="requests",
+                coverage=item.coverage,
+                quality=DataQuality.MEASURED if item.total else DataQuality.MISSING,
+                config_version="contract-v0.1",
+            )
+            for item in body.post_effect_sli
+        )
+        base_policy = app.state.verification_service.default_hold_policy
+        override_policy = HoldPolicy(
+            min_intervals=(body.min_intervals if body.min_intervals is not None
+                           else base_policy.min_intervals),
+            min_hold_seconds=(body.min_hold_seconds if body.min_hold_seconds is not None
+                              else base_policy.min_hold_seconds),
+            min_coverage=(body.min_coverage if body.min_coverage is not None
+                          else base_policy.min_coverage),
+            require_sync=(body.require_sync if body.require_sync is not None
+                          else base_policy.require_sync),
+            policy_version=base_policy.policy_version,
+        )
+        verification, outcome = app.state.verification_service.verify_and_record(
+            incident_id,
+            events[0].run_id,
+            actor,
+            receipt,
+            sync_obs,
+            samples,
+            expected_version=expected,
+            idempotency_key=key,
+            hold_policy=override_policy,
+        )
+        if outcome.status is ReceiptStatus.REFUSED:
+            command_response(outcome)
+        return jsonable_encoder(verification)
+
+    @app.post("/api/v1/incidents/{incident_id}/closure")
+    def close_incident(
+        incident_id: str,
+        body: ClosureRequest,
+        request: Request,
+        if_match: int | None = Header(default=None, alias="If-Match"),
+        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    ):
+        actor = trusted_actor(request)
+        command = CommandRequest(
+            "close_incident",
+            incident_id,
+            None,
+            payload=body.model_dump(),
+        )
+        outcome = app.state.command_service.handle(command, actor, if_match, idempotency_key or "")
+        if outcome.status is ReceiptStatus.REFUSED:
+            command_response(outcome)
+        closure = IncidentClosure(
+            verified_ref=body.verified_ref,
+            actor=actor,
+            at=outcome.detail or datetime.now(UTC).isoformat(),
+            rationale=body.rationale,
+            incident_budget=None,
+            config_version=body.config_version,
+        )
+        return jsonable_encoder(closure)
 
     @app.get("/api/v1/controls/kill-switch")
     def get_kill_switch():

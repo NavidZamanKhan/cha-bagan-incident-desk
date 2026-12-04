@@ -97,6 +97,10 @@ class PlatformIncidentCommand:
             return self.ledger.control(command, actor, expected_version, idempotency_key)
         if kind == "transition":
             return self.ledger.transition(command, actor, expected_version, idempotency_key)
+        if kind == "record_verification":
+            return self.ledger.record_verification(command, actor, expected_version, idempotency_key)
+        if kind == "close_incident":
+            return self.ledger.close_incident(command, actor, expected_version, idempotency_key)
         if kind == "reserve_action":
             guard: GuardTrace | None = None
             snapshot: SafetySnapshot | None = None
