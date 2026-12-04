@@ -105,7 +105,7 @@ def build_signals_sli_callables() -> tuple[Any, Any] | None:
             total=res.user_visible.total,
             unit="requests",
             coverage=1.0 if res.user_visible.total else None,
-            quality=DataQuality.MEASURED if res.user_visible.total else DataQuality.MISSING,
+            quality=DataQuality.MEASURED if res.user_visible.total else DataQuality.UNAVAILABLE,
             config_version=context.config_version,
             exclusions=tuple(
                 ExclusionSummary(rule=ex.rule_id, removed_total=ex.removed_total,

@@ -191,3 +191,90 @@ def test_scenario_a_end_to_end_kill_l0_readonly_then_l2_proposals_and_human_appr
                              f"decision:{incident_id}"))
                 cur.execute("DELETE FROM platform_audit.events WHERE stream_id = %s", (incident_id,))
                 cur.execute("DELETE FROM platform_audit.streams WHERE stream_id = %s", (incident_id,))
+
+
+def test_real_merged_agent_loop_and_signals_real_pipeline_on_scenario_a(monkeypatch):
+    """End-to-end validation with ZERO mocks: real merged AgentLoop + RulesReasoningAdapter + signals_real."""
+    _install_schema()
+    monkeypatch.setenv("CHA_BAGAN_PIPELINE_PROFILE", "signals_real")
+    lead = Actor("sre-lead-real", ActorRole.SRE_LEAD)
+    authed_app = create_app(
+        actor_provider=lambda _req: lead,
+        trusted_subjects=frozenset({lead.subject}),
+    )
+    client = TestClient(authed_app)
+    key = f"real-loop-a-{uuid4()}"
+    incident_id = None
+    try:
+        # 1. Replay Scenario A through real `signals_real` SLI evaluator (4260 / 30000 bad).
+        run = client.post("/api/v1/runs",
+                          json={"dataset_ref": "corrected/scenario-A.compact.json"},
+                          headers={"Idempotency-Key": key}).json()
+        incident_id = run["incident_id"]
+        stages = {s["stage"]: s["status"] for s in run["pipeline"]["stages"]}
+        assert stages["collect"] == "complete"
+        assert stages["observe"] == "complete"
+        assert run["pipeline"]["termination_reason"] == "CORRELATOR_UNAVAILABLE"
+
+        events = client.get(f"/api/v1/history/{incident_id}").json()["items"]
+        observe_ev = next(e for e in events if e["payload"].get("stage") == "observe")
+        assert observe_ev["payload"]["summary"]["bad"] == 4260
+        assert observe_ev["payload"]["summary"]["total"] == 30000
+        assert observe_ev["payload"]["source"] == "integrated"
+
+        # 2. Kill switch ON -> real AgentLoop runs L0 read-only triage (metrics, logs, changes) & stops cleanly!
+        inv_l0 = client.post(f"/api/v1/incidents/{incident_id}/investigate")
+        assert inv_l0.status_code == 200, inv_l0.text
+        l0_body = inv_l0.json()
+        assert l0_body["kill_switch_active"] is True
+        assert l0_body["stop_reason"] == "completed"
+        assert l0_body["trajectory_count"] >= 3
+        assert all(step["persisted"] for step in l0_body["steps"])
+        assert client.get(f"/api/v1/incidents/{incident_id}/proposals").json()["items"] == []
+
+        # 3. Clear kill switch + set L2 -> real AgentLoop runs read triage, sees explicit
+        #    CORRELATE_UNAVAILABLE gap, honestly calls `ask_operator` via PlatformIncidentCommand,
+        #    and stops with `escalation_required` without fabricating a root cause!
+        ks = client.get("/api/v1/controls/kill-switch").json()
+        assert client.put("/api/v1/controls/kill-switch", json={"enabled": False},
+                          headers={"If-Match": str(ks["version"]),
+                                   "Idempotency-Key": f"{key}-clear"}).status_code == 200
+        ver = client.get(f"/api/v1/incidents/{incident_id}").json()["version"]
+        assert client.post(f"/api/v1/incidents/{incident_id}/control", json={"level": "L2"},
+                           headers={"If-Match": str(ver),
+                                    "Idempotency-Key": f"{key}-l2"}).status_code == 200
+
+        inv_l2 = client.post(f"/api/v1/incidents/{incident_id}/investigate")
+        assert inv_l2.status_code == 200, inv_l2.text
+        l2_body = inv_l2.json()
+        assert l2_body["stop_reason"] == "escalation_required"
+        assert len(l2_body["proposal_refs"]) == 1
+        assert all(step["persisted"] for step in l2_body["steps"])
+        trajectory = client.get(f"/api/v1/incidents/{incident_id}/trajectory").json()["items"]
+        assert len(trajectory) == l0_body["trajectory_count"] + l2_body["trajectory_count"]
+        assert len({step["step_id"] for step in trajectory}) == len(trajectory)
+        read_refs = [step["result_ref"] for step in trajectory
+                     if step["tool_name"] in ("query_metrics", "query_logs", "list_changes")]
+        assert any(ref and "#log_lines/" in ref for ref in read_refs)
+        assert any(ref and "#config_revisions/" in ref for ref in read_refs)
+        proposals = client.get(f"/api/v1/incidents/{incident_id}/proposals").json()["items"]
+        assert len(proposals) == 1
+        assert proposals[0]["event_type"] == "approval_requested"
+        assert "CORRELATOR_UNAVAILABLE" in proposals[0]["payload"]["missing"]
+        cited = proposals[0]["payload"]["evidence_refs"]
+        assert any("#log_lines/" in ref for ref in cited)
+        assert any("#config_revisions/" in ref for ref in cited)
+        assert all(ref.startswith(("fixture:corrected/scenario-A.compact.json#",
+                                   f"ev-{run['id']}-metric-")) for ref in cited)
+    finally:
+        kv = PostgresAuthorization().get_kill_state()["version"]
+        PostgresAuthorization().kill(lead, True, kv, f"{key}-restore")
+        with _connect() as conn, conn.cursor() as cur:
+            cur.execute("DELETE FROM platform_audit.reservations WHERE scope_key = 'platform:kill' "
+                        "AND idempotency_key IN (%s,%s)", (f"{key}-clear", f"{key}-restore"))
+            if incident_id:
+                cur.execute("DELETE FROM platform_audit.reservations WHERE scope_key IN (%s,%s,%s,%s,%s)",
+                            ("replay-intake", f"pipeline:{incident_id}", f"control:{incident_id}",
+                             f"proposal:{incident_id}", f"agent-step:{incident_id}"))
+                cur.execute("DELETE FROM platform_audit.events WHERE stream_id = %s", (incident_id,))
+                cur.execute("DELETE FROM platform_audit.streams WHERE stream_id = %s", (incident_id,))

@@ -309,9 +309,9 @@ def create_app(
         default_profiles["signals_real"] = PipelineComponents(
             queries=Queries(doubles["metrics"], doubles["logs"], doubles["traces"],
                             doubles["changes"]),
+            mode="integrated",
             normalize_requests=signals_sli[0],
             evaluate_sli=signals_sli[1],
-            simulated_stages=frozenset(),
         )
     profiles = pipeline_profiles or default_profiles
     selected_profile = os.getenv("CHA_BAGAN_PIPELINE_PROFILE", "contract_double")

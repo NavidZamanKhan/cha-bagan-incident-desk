@@ -8,9 +8,11 @@ duplicating the agent or allowing proposals to bypass `PlatformIncidentCommand`.
 from __future__ import annotations
 
 import importlib
+import json
 from collections.abc import Callable, Mapping
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from typing import Any
+from uuid import uuid4
 
 from backend.adapters.persistence.authorization import MemoryAuthorization, PostgresAuthorization
 from backend.application.commands import PlatformIncidentCommand
@@ -75,7 +77,8 @@ class FixtureMetricsQuery:
             matched.append(MetricSeries(
                 name=name,
                 series_type="counter",
-                labels={**labels, "source_ref": f"fixture:{self._dataset_ref}#metric_series/{item['id']}"},
+                labels={**labels, "run_id": context.run_id,
+                        "source_ref": f"fixture:{self._dataset_ref}#metric_series/{item['id']}"},
                 points=pts,
                 source_grain_s=300,
                 coverage=1.0,
@@ -121,7 +124,22 @@ class FixtureLogQuery:
                 continue
             if spec.severity and str(item.get("level", "")).lower() != spec.severity.lower():
                 continue
-            if needle and needle != "*" and needle not in body.lower() and needle not in str(item.get("response_flags", "")).lower():
+            if needle == "status>=500":
+                try:
+                    fields = json.loads(body)
+                except (TypeError, ValueError):
+                    fields = {}
+                if not isinstance(fields, dict):
+                    fields = {}
+                raw_status = next((source[key] for source in (item, fields)
+                                   for key in ("status_code", "status", "code") if key in source), None)
+                try:
+                    status = int(raw_status)
+                except (TypeError, ValueError):
+                    continue
+                if status < 500:
+                    continue
+            elif needle and needle != "*" and needle not in body.lower() and needle not in str(item.get("response_flags", "")).lower():
                 continue
             raw_flags = item.get("response_flags")
             flags = ((str(raw_flags),) if isinstance(raw_flags, str) and raw_flags
@@ -196,7 +214,8 @@ class FixtureTraceQuery:
                 duration_ms=float(s.get("duration_ms", 0.0)),
                 parent_span_id=s.get("parent_span_id"),
                 status_code=s.get("status_code"),
-                attributes=dict(s.get("attributes") or {}),
+                attributes={**dict(s.get("attributes") or {}), "run_id": context.run_id,
+                            "source_ref": f"fixture:{self._dataset_ref}#trace_spans/{s['id']}"},
             )
             for s in raw_spans
         )
@@ -325,6 +344,8 @@ def build_observation_digest(
     gaps: list[str] = []
     seen_ev: set[str] = set()
     for ev in events:
+        if ev.run_id != run_context.run_id:
+            continue
         for ref in ev.evidence_refs:
             if ref not in seen_ev:
                 seen_ev.add(ref)
@@ -365,16 +386,17 @@ def build_deterministic_agent_runner(
     except (ImportError, AttributeError):
         return None
 
-    default_cfg_map: dict[str, Any] = {
+    base_cfg_map: dict[str, Any] = {
         "reasoning": {"adapter": "rules"},
         "autonomy": {"default": "L1", "kill_switch": False},
         "tools": {
-            "read": ["query_metrics", "query_logs", "query_traces", "list_changes"],
+            "read": ["query_metrics", "query_logs", "get_trace", "list_changes", "get_revision"],
             "propose": ["propose_attribution", "propose_plan", "ask_operator"],
-            "write": [],  # Real remediation remains strictly disabled in Step 12A.
+            "write": [],  # Real remediation remains strictly disabled.
         },
     }
-    config = load_config_fn(dict(config_override) if config_override is not None else default_cfg_map)
+    if config_override is not None:
+        base_cfg_map = dict(config_override)
 
     def _run(
         incident_id: str,
@@ -382,10 +404,22 @@ def build_deterministic_agent_runner(
         queries: Queries,
         cmd_service: PlatformIncidentCommand,
         _clock: Clock,
-        _budget: AgentBudget,
+        budget: AgentBudget,
         autonomy_level: AutonomyLevel,
         kill_switch_active: bool,
     ) -> AgentRunnerOutput:
+        cfg_map = {
+            **base_cfg_map,
+            "budgets": {
+                "max_agent_steps": budget.max_agent_steps,
+                "max_tool_calls": budget.max_tool_calls,
+                "max_tokens": budget.max_tokens,
+                "max_wall_clock_seconds": budget.max_wall_clock_seconds,
+                "max_identical_plans": budget.max_identical_plans,
+                "max_actions_per_hour": budget.max_actions_per_hour,
+            },
+        }
+        config = load_config_fn(cfg_map)
         phys_clock = SystemClock()
         agent_actor = Actor(subject="agent-local", role=ActorRole.AGENT)
         deps = deps_cls(
@@ -424,7 +458,8 @@ def build_deterministic_agent_runner(
         usage = state.usage
         proposal_refs = tuple(
             step.result_ref for step in state.trajectory
-            if step.result_ref and str(step.result_ref).startswith("proposal:")
+            if (step.tool_name in ("propose_attribution", "propose_plan", "ask_operator")
+                and step.result_ref and step.error is None)
         )
         return AgentRunnerOutput(
             trajectory=tuple(state.trajectory),
@@ -492,9 +527,11 @@ class AgentInvestigationService:
             autonomy,
             kill_active,
         )
+        investigation_id = f"inv-{uuid4()}"
         persisted_steps: list[dict[str, Any]] = []
         for step in output.trajectory:
-            step_dict = asdict(step)
+            persisted_step = replace(step, step_id=f"{investigation_id}:{step.step_id}")
+            step_dict = asdict(persisted_step)
             cmd = CommandRequest(
                 command_type="record_agent_step",
                 incident_id=incident_id,
@@ -502,10 +539,10 @@ class AgentInvestigationService:
                 payload=step_dict,
             )
             outcome = self.command_service.handle(
-                cmd, self.agent_actor, None, f"agent-step:{step.step_id}",
+                cmd, self.agent_actor, None, f"agent-step:{persisted_step.step_id}",
             )
             persisted_steps.append({
-                "step_id": step.step_id,
+                "step_id": persisted_step.step_id,
                 "step_index": step.step_index,
                 "tool_name": step.tool_name,
                 "stop_reason": step.stop_reason,
