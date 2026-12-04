@@ -51,11 +51,13 @@ function CandidateCard({
   rank,
   rankingBasis,
   rankingVersion,
+  onInspectEvidenceRef,
 }: {
   candidate: CauseCandidate;
   rank: number;
   rankingBasis: string;
   rankingVersion: string;
+  onInspectEvidenceRef?: (ref: string) => void;
 }) {
   const formattedScore = formatRelativeRankingScore(candidate.score);
   const hasAgainst = candidate.against.length > 0;
@@ -89,13 +91,13 @@ function CandidateCard({
           <span className="f5-candidate-field-label">Primary field:</span>
           <span className="mono">{candidate.field}</span>
           <span className="f5-diff-chip f5-diff-chip--previous mono">
-            {formatNullableText(candidate.previous)}
+            Was: {formatNullableText(candidate.previous)}
           </span>
           <span className="f5-diff-arrow" aria-hidden="true">
             -&gt;
           </span>
           <span className="f5-diff-chip f5-diff-chip--current mono">
-            {formatNullableText(candidate.current)}
+            Now: {formatNullableText(candidate.current)}
           </span>
           {candidate.change_ref ? (
             <span className="f5-change-ref mono">ref {candidate.change_ref}</span>
@@ -111,11 +113,23 @@ function CandidateCard({
           </div>
           {candidate.support.length > 0 ? (
             <div className="f5-chip-row">
-              {candidate.support.map((ref, idx) => (
-                <span key={`${candidate.id}-sup-${idx}-${ref}`} className="f5-ref-chip mono">
-                  {ref}
-                </span>
-              ))}
+              {candidate.support.map((ref, idx) =>
+                onInspectEvidenceRef ? (
+                  <button
+                    key={`${candidate.id}-sup-${idx}-${ref}`}
+                    type="button"
+                    className="f5-ref-chip f9-clickable-ref mono"
+                    title={`Inspect evidence ${ref}`}
+                    onClick={() => onInspectEvidenceRef(ref)}
+                  >
+                    {ref}
+                  </button>
+                ) : (
+                  <span key={`${candidate.id}-sup-${idx}-${ref}`} className="f5-ref-chip mono">
+                    {ref}
+                  </span>
+                ),
+              )}
             </div>
           ) : (
             <p className="f5-bucket-empty">None recorded.</p>
@@ -136,14 +150,26 @@ function CandidateCard({
           </div>
           {hasAgainst ? (
             <div className="f5-chip-row">
-              {candidate.against.map((ref, idx) => (
-                <span
-                  key={`${candidate.id}-ag-${idx}-${ref}`}
-                  className="f5-ref-chip f5-ref-chip--against mono"
-                >
-                  {ref}
-                </span>
-              ))}
+              {candidate.against.map((ref, idx) =>
+                onInspectEvidenceRef ? (
+                  <button
+                    key={`${candidate.id}-ag-${idx}-${ref}`}
+                    type="button"
+                    className="f5-ref-chip f5-ref-chip--against f9-clickable-ref mono"
+                    title={`Inspect contradicting evidence ${ref}`}
+                    onClick={() => onInspectEvidenceRef(ref)}
+                  >
+                    {ref}
+                  </button>
+                ) : (
+                  <span
+                    key={`${candidate.id}-ag-${idx}-${ref}`}
+                    className="f5-ref-chip f5-ref-chip--against mono"
+                  >
+                    {ref}
+                  </span>
+                ),
+              )}
             </div>
           ) : (
             <p className="f5-bucket-empty">No contradicting evidence refs recorded.</p>
@@ -184,7 +210,8 @@ export function AttributionPanel({
   incidentId,
   version,
   mode,
-}: AttributionPanelProps) {
+  onInspectEvidenceRef,
+}: AttributionPanelProps & { onInspectEvidenceRef?: (ref: string) => void }) {
   const configDiffs = useMemo(() => collectConfigDiffs(attribution), [attribution]);
   const actionAvailability = useMemo(() => getAttributionActionAvailability(mode), [mode]);
 
@@ -333,14 +360,26 @@ export function AttributionPanel({
                         <td>
                           {diff.evidence_refs.length > 0 ? (
                             <div className="f5-chip-row">
-                              {diff.evidence_refs.map((ref, refIndex) => (
-                                <span
-                                  key={`${diff.change_ref}-ev-${refIndex}-${ref}`}
-                                  className="f5-ref-chip mono"
-                                >
-                                  {ref}
-                                </span>
-                              ))}
+                              {diff.evidence_refs.map((ref, refIndex) =>
+                                onInspectEvidenceRef ? (
+                                  <button
+                                    key={`${diff.change_ref}-ev-${refIndex}-${ref}`}
+                                    type="button"
+                                    className="f5-ref-chip f9-clickable-ref mono"
+                                    title={`Inspect evidence ${ref}`}
+                                    onClick={() => onInspectEvidenceRef(ref)}
+                                  >
+                                    {ref}
+                                  </button>
+                                ) : (
+                                  <span
+                                    key={`${diff.change_ref}-ev-${refIndex}-${ref}`}
+                                    className="f5-ref-chip mono"
+                                  >
+                                    {ref}
+                                  </span>
+                                ),
+                              )}
                             </div>
                           ) : (
                             <span className="f5-muted-text">None</span>
@@ -376,6 +415,7 @@ export function AttributionPanel({
                     rank={index + 1}
                     rankingBasis={attribution.ranked_candidates.ranking_basis}
                     rankingVersion={attribution.ranked_candidates.ranking_version}
+                    onInspectEvidenceRef={onInspectEvidenceRef}
                   />
                 ))}
               </div>
@@ -394,15 +434,14 @@ export function AttributionPanel({
             </p>
           </div>
           <StatusBadge
-            label={actionAvailability.available ? "Available" : "Pending Backend"}
+            label={actionAvailability.available ? "Available" : "Read-only"}
             tone={actionAvailability.available ? "success" : "warning"}
           />
         </div>
 
         {!actionAvailability.available ? (
           <div className="f5-unavailable-banner" role="status">
-            <strong>Controls Disabled (Backend Route Pending):</strong>{" "}
-            <span className="mono">{actionAvailability.reason}</span>
+            Review the evidence and ranked causes above. The current backend cannot record attribution decisions.
           </div>
         ) : null}
 

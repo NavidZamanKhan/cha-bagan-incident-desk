@@ -300,15 +300,15 @@
 }
 
 .f5-diff-chip--previous {
-  color: var(--status-critical-fg);
-  background-color: var(--status-critical-bg);
-  border-color: var(--status-critical-border);
+  color: var(--status-neutral-fg);
+  background-color: var(--status-neutral-bg);
+  border-color: var(--status-neutral-border);
 }
 
 .f5-diff-chip--current {
-  color: var(--status-success-fg);
-  background-color: var(--status-success-bg);
-  border-color: var(--status-success-border);
+  color: var(--status-warning-fg);
+  background-color: var(--status-warning-bg);
+  border-color: var(--status-warning-border);
 }
 
 .f5-diff-chip--unknown {

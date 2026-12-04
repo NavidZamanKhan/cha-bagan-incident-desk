@@ -23,6 +23,19 @@ function jsonResponse(body: unknown, status = 200): Response {
   });
 }
 
+test("live action previews never reach the side-effecting admission route", async () => {
+  let requests = 0;
+  const live = new HttpDeskApiClient({ fetchImpl: async () => {
+    requests += 1;
+    return jsonResponse({});
+  } });
+  await assert.rejects(
+    live.executeAction("inc-preview", { target: "ledger", action_digest: "sha256:preview", plan_version: 1, dry_run: true }, 3, "preview-key"),
+    (error: unknown) => error instanceof ApiError && error.endpointUnavailable,
+  );
+  assert.equal(requests, 0);
+});
+
 test("mock client reuses approved JSON fixtures verbatim, preserves nulls, and deep-clones", async () => {
   const mock = new MockDeskApiClient();
   assert.equal(mock.mode, "mock");

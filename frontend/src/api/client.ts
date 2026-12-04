@@ -48,6 +48,7 @@ import {
   validateRunResponse,
   validateScenarioCatalog,
   validateTrajectoryPage,
+  validateVerification,
 } from "./validators.ts";
 
 export type EndpointImplementationStatus = "implemented" | "pending_backend";
@@ -80,13 +81,14 @@ export const API_ENDPOINT_CATALOG: Readonly<Record<string, EndpointMetadata>> = 
   setControl: { method: "POST", path: "/api/v1/incidents/{id}/control", status: "implemented", note: "Autonomy level control (durable store required)" },
   submitApproval: { method: "POST", path: "/api/v1/incidents/{id}/approvals", status: "implemented", note: "Human decision bound to plan_version & action_digest" },
   transition: { method: "PATCH", path: "/api/v1/incidents/{id}", status: "implemented", note: "Lifecycle transition with preconditions" },
-  executeAction: { method: "POST", path: "/api/v1/incidents/{id}/actions", status: "implemented", note: "Fenced action admission (real remediation disabled)" },
+  executeAction: { method: "POST", path: "/api/v1/incidents/{id}/actions", status: "implemented", note: "Live route reserves effects; a read-only preview is unavailable" },
   platform: { method: "GET", path: "/api/v1/platform", status: "implemented", note: "Platform health, kill switch, and worker state" },
   session: { method: "POST", path: "/api/v1/session", status: "pending_backend", note: "OpenAPI contract route; pending backend wiring" },
   attribution: { method: "POST", path: "/api/v1/incidents/{id}/attribution", status: "pending_backend", note: "OpenAPI contract route; pending backend wiring" },
-  verification: { method: "POST", path: "/api/v1/incidents/{id}/verification", status: "pending_backend", note: "OpenAPI contract route; pending playground merge" },
-  closure: { method: "POST", path: "/api/v1/incidents/{id}/closure", status: "pending_backend", note: "OpenAPI contract route; pending playground merge" },
+  verification: { method: "POST", path: "/api/v1/incidents/{id}/verification", status: "implemented", note: "Dual-verdict verification check (cause_removed + symptom_resolved)" },
+  closure: { method: "POST", path: "/api/v1/incidents/{id}/closure", status: "implemented", note: "Gated incident closure requiring passing verification & If-Match" },
   review: { method: "GET", path: "/api/v1/incidents/{id}/review", status: "pending_backend", note: "OpenAPI contract route; pending backend PIR endpoint" },
+  corrections: { method: "POST", path: "/api/v1/incidents/{id}/corrections", status: "pending_backend", note: "Recording review corrections is unavailable" },
   evaluation: { method: "GET", path: "/api/v1/evaluation", status: "pending_backend", note: "OpenAPI contract route; pending backend calibration endpoint" },
 });
 
@@ -454,10 +456,18 @@ export class HttpDeskApiClient implements DeskApiClient {
     idempotencyKey?: string,
     options?: RequestOptions,
   ): Promise<RunResponse> {
+    if (req.seed != null) {
+      throw new ApiError({
+        status: 400,
+        code: "INVALID_FIELD",
+        message: "Custom replay seeds are unavailable.",
+        detail: "The live API uses the seed recorded in the selected fixture catalog.",
+      });
+    }
     const key =
       idempotencyKey !== undefined ? requireIdempotencyKey(idempotencyKey, "startRun") : undefined;
     return this.request("POST", "/api/v1/runs", validateRunResponse, {
-      body: req,
+      body: { dataset_ref: req.dataset_ref, reading: req.reading },
       idempotencyKey: key,
       endpointKey: "startRun",
       options,
@@ -612,24 +622,19 @@ export class HttpDeskApiClient implements DeskApiClient {
   }
 
   async executeAction(
-    incidentId: string,
-    req: ActionRequest,
-    ifMatch: number | undefined,
-    idempotencyKey: string,
-    options?: RequestOptions,
+    _incidentId: string,
+    _req: ActionRequest,
+    _ifMatch: number | undefined,
+    _idempotencyKey: string,
+    _options?: RequestOptions,
   ): Promise<Outcome> {
-    return this.request(
-      "POST",
-      `/api/v1/incidents/${encodeURIComponent(incidentId)}/actions`,
-      validateOutcome,
-      {
-        body: req,
-        ifMatch,
-        idempotencyKey: requireIdempotencyKey(idempotencyKey, "executeAction"),
-        endpointKey: "executeAction",
-        options,
-      },
-    );
+    throw new ApiError({
+      status: 501,
+      code: "ENDPOINT_UNAVAILABLE",
+      message: "Live action preview is unavailable.",
+      detail: "The live action route reserves external effects and has no dry-run option.",
+      endpointUnavailable: true,
+    });
   }
 
   async requestVerification(
@@ -641,12 +646,7 @@ export class HttpDeskApiClient implements DeskApiClient {
     return this.request(
       "POST",
       `/api/v1/incidents/${encodeURIComponent(incidentId)}/verification`,
-      (raw) => {
-        if (typeof raw !== "object" || raw === null || typeof (raw as Record<string, unknown>).disposition !== "string") {
-          throw new ResponseValidationError("verification", "missing disposition");
-        }
-        return raw as Verification;
-      },
+      validateVerification,
       {
         body: payload,
         idempotencyKey: requireIdempotencyKey(idempotencyKey, "requestVerification"),

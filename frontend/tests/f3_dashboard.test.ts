@@ -243,6 +243,7 @@ test("c) Duplicate submission prevention while startRun is pending", async () =>
 
 test("d) Mutation failure performs zero automatic retries and explicit retryLastLaunch reuses exact same Idempotency-Key", async () => {
   const seenKeys: string[] = [];
+  const seenBodies: unknown[] = [];
   let fetchCount = 0;
 
   const liveClient = new HttpDeskApiClient({
@@ -251,6 +252,7 @@ test("d) Mutation failure performs zero automatic retries and explicit retryLast
       fetchCount += 1;
       const headers = init?.headers as Record<string, string>;
       seenKeys.push(headers["Idempotency-Key"] ?? "");
+      seenBodies.push(JSON.parse(String(init?.body)));
 
       if (fetchCount === 1) {
         return jsonResponse(
@@ -280,7 +282,7 @@ test("d) Mutation failure performs zero automatic retries and explicit retryLast
     const input = {
       dataset_ref: "corrected/scenario-A.compact.json",
       reading: "corrected" as const,
-      seed: 101,
+      seed: null,
     };
 
     // First attempt fails -> zero automatic retries
@@ -304,6 +306,10 @@ test("d) Mutation failure performs zero automatic retries and explicit retryLast
     assert.equal(fetchCount, 2);
     assert.equal(seenKeys.length, 2);
     assert.equal(seenKeys[1], seenKeys[0]);
+    assert.deepEqual(seenBodies, [
+      { dataset_ref: input.dataset_ref, reading: input.reading },
+      { dataset_ref: input.dataset_ref, reading: input.reading },
+    ]);
     assert.equal(controller.getState().launchError, null);
     assert.equal(controller.getState().activeRunOutcome, "incident_created");
   } finally {

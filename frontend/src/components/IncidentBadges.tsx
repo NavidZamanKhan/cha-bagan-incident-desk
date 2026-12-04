@@ -93,7 +93,7 @@ export function GapsAndDegradationNotice({
           <ul className="gaps-notice-list">
             {gaps.map((gap, index) => (
               <li key={`gap-${index}-${gap}`} className="mono">
-                {gap}
+                {gap === "LONG_WINDOW_MISSING" ? "Long-window telemetry is unavailable." : gap}
               </li>
             ))}
           </ul>
@@ -128,8 +128,8 @@ export function AllowedActionsList({ actions }: AllowedActionsListProps) {
   return (
     <div className="allowed-actions-list" aria-label="Allowed actions">
       {actions.map((action, index) => (
-        <span key={`action-${index}-${action}`} className="action-chip mono">
-          {action}
+        <span key={`action-${index}-${action}`} className="action-chip">
+          {action.replaceAll("_", " ").replace(/^./, (letter) => letter.toUpperCase())}
         </span>
       ))}
     </div>
