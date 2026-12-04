@@ -1,0 +1,36 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Node / Frontend
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+diagrams/node_modules/
+
+# Environment & Local Data
+.env
+.env.*
+!.env.example
+data/
+*.db
+*.sqlite3
+
+# Organizer / Telemetry artifacts
+fixtures/verbose/
+*.om
+tsdb-*/
+
+# OS / Editor
+.DS_Store
+Thumbs.db

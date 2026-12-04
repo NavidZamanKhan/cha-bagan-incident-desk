@@ -1,0 +1,1 @@
+"""backend.adapters.persistence package."""
