@@ -171,7 +171,7 @@ def test_http_verification_projects_in_memory_mode_and_closure_refuses_non_durab
                 "hold_start", "hold_end", "coverage", "sli_refs", "disposition"):
         assert key in v_body
     assert v_body["disposition"] == "unknown"
-    assert v_body["remaining_gap"] == "SYNC_UNKNOWN"
+    assert v_body["remaining_gap"] == "POST_FIX_PROVENANCE_UNAVAILABLE"
 
     inc_view = client.get(f"/api/v1/incidents/{inc_id}").json()
     assert inc_view["verification"]["id"] == v_body["id"]

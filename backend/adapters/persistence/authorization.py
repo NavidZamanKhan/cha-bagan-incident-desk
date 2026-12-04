@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from threading import RLock
 from typing import Any, Literal
 from uuid import uuid4
@@ -994,6 +994,7 @@ class PostgresAuthorization:
         cause_removed = v_data.get("cause_removed")
         symptom_resolved = v_data.get("symptom_resolved")
         deployment_synced = payload.get("deployment_synced")
+        provenance = dict(payload.get("provenance") or {})
 
         # Scenario M & premature-pass safeguard: never persist 'pass' unless both
         # cause_removed and symptom_resolved are explicitly True and sync is not False.
@@ -1001,12 +1002,26 @@ class PostgresAuthorization:
             cause_removed is not True
             or symptom_resolved is not True
             or deployment_synced is False
+            or provenance.get("source") not in ("telemetry", "fixture-replay")
+            or not provenance.get("source_ref")
+            or not provenance.get("source_digest")
+            or tuple(provenance.get("sample_refs") or ()) != tuple(v_data.get("sli_refs") or ())
+            or len(provenance.get("sample_refs") or ()) < 3
         ):
             return Outcome(
                 f"cmd-{uuid4()}", ReceiptStatus.REFUSED,
                 error="VERIFICATION_REQUIRED",
-                detail="Passing verification requires cause_removed=True, symptom_resolved=True, and non-failed sync",
+                detail="Passing verification requires cause, symptom, sync, and trusted post-fix provenance",
             )
+        if disposition == "pass":
+            try:
+                observed_at = datetime.fromisoformat(str(provenance["observed_at"]))
+                if (observed_at.tzinfo is None
+                        or not 0 <= (datetime.now(UTC) - observed_at).total_seconds() <= 300):
+                    raise ValueError("stale provenance")
+            except (KeyError, TypeError, ValueError):
+                return Outcome(f"cmd-{uuid4()}", ReceiptStatus.REFUSED,
+                               error="VERIFICATION_REQUIRED", detail="Post-fix provenance is stale")
 
         with _connect() as conn, conn.cursor() as cur:
             cur.execute("SELECT version FROM platform_audit.safety_control WHERE id = true FOR UPDATE")
@@ -1030,6 +1045,17 @@ class PostgresAuthorization:
                                error="STALE_VERSION", detail="Incident version changed")
 
             run_id = self._resolve_run_id(cur, incident_id, command.run_id)
+            if disposition == "pass":
+                cur.execute(
+                    "SELECT 1 FROM platform_audit.events WHERE stream_id = %s "
+                    "AND body->>'event_type' = 'action_executed' "
+                    "AND body->'payload'->>'effect_key' = %s LIMIT 1",
+                    (incident_id, str(v_data.get("action_ref") or "")),
+                )
+                if cur.fetchone() is None:
+                    return Outcome(f"cmd-{uuid4()}", ReceiptStatus.REFUSED,
+                                   error="VERIFICATION_REQUIRED",
+                                   detail="Referenced action was not executed for this incident")
             ev_type = (
                 EventType.RECOVERY_VERIFIED if disposition == "pass"
                 else EventType.VERIFICATION_FAILED if disposition == "fail"
@@ -1041,13 +1067,14 @@ class PostgresAuthorization:
                 "verification": v_data,
                 "deployment_synced": deployment_synced,
                 "policy_version": str(payload.get("policy_version", "v0.1")),
+                "provenance": provenance,
             })
             cur.execute(
                 "INSERT INTO platform_audit.verifications "
                 "(verification_id, incident_id, run_id, stream_version, action_ref, sync_ref, "
                 "cause_removed, deployment_synced, symptom_resolved, hold_start, hold_end, "
-                "coverage, sli_refs, disposition, remaining_gap, policy_version) "
-                "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+                "coverage, sli_refs, disposition, remaining_gap, policy_version, provenance) "
+                "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
                 (
                     vid, incident_id, run_id, version,
                     str(v_data.get("action_ref", "")),
@@ -1058,6 +1085,7 @@ class PostgresAuthorization:
                     Jsonb(list(v_data.get("sli_refs") or [])),
                     disposition, v_data.get("remaining_gap"),
                     str(payload.get("policy_version", "v0.1")),
+                    Jsonb(provenance),
                 ),
             )
             self._remember(cur, scope, idempotency_key, digest, version)
@@ -1117,14 +1145,20 @@ class PostgresAuthorization:
                                detail=f"Incident must be in VERIFYING to close (got {source_lc.value})")
 
             cur.execute(
-                "SELECT stream_version, cause_removed, deployment_synced, symptom_resolved, disposition "
+                "SELECT stream_version, cause_removed, deployment_synced, symptom_resolved, "
+                "disposition, provenance, recorded_at, sli_refs "
                 "FROM platform_audit.verifications "
                 "WHERE verification_id = %s AND incident_id = %s",
                 (verified_ref, incident_id),
             )
             ver_row = cur.fetchone()
+            proof = dict(ver_row[5] or {}) if ver_row is not None else {}
             if (ver_row is None or ver_row[4] != "pass" or ver_row[1] is not True
-                    or ver_row[3] is not True or ver_row[2] is False):
+                    or ver_row[3] is not True or ver_row[2] is False
+                    or proof.get("source") not in ("telemetry", "fixture-replay")
+                    or not proof.get("source_ref") or not proof.get("source_digest")
+                    or tuple(proof.get("sample_refs") or ()) != tuple(ver_row[7] or ())
+                    or ver_row[6] < datetime.now(UTC) - timedelta(minutes=15)):
                 self._audit_refusal(cur, incident_id, "close_incident", actor,
                                     idempotency_key, "VERIFICATION_REQUIRED",
                                     "Referenced verification is missing or did not pass")

@@ -7,7 +7,7 @@ import json
 import os
 from collections.abc import Callable, Mapping
 from contextlib import asynccontextmanager
-from dataclasses import replace
+from dataclasses import asdict, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from time import perf_counter
@@ -60,7 +60,11 @@ from backend.application.pipeline import PipelineComponents, PipelineOrchestrato
 from backend.application.safety_context import build_safety_snapshot, planned_action_from_command
 from backend.application.sli_bridge import build_signals_sli_callables
 from backend.application.slo_config import load_raw_slo_config
-from backend.application.verification import HoldPolicy, RecoveryVerificationService
+from backend.application.verification import (
+    HoldPolicy,
+    PostFixEvidence,
+    RecoveryVerificationService,
+)
 from backend.contracts import (
     Actor,
     ActorRole,
@@ -230,6 +234,7 @@ def create_app(
     hold_policy: HoldPolicy | None = None,
     notification_port: Notification | None = None,
     alert_policy: AlertPolicy | None = None,
+    post_fix_source: Callable[[str, Run, str], PostFixEvidence | None] | None = None,
 ) -> FastAPI:
     configured_pg = "CHA_BAGAN_PG_PASSWORD_FILE" in os.environ
     backend = os.getenv("CHA_BAGAN_STORE_BACKEND") or ("postgres" if configured_pg else "memory")
@@ -700,22 +705,73 @@ def create_app(
             if body.sync_observation is not None else None
         )
         samples = []
-        if signals_sli is not None:
-            run = run_from_event(events[0])
+        provenance = None
+        run = run_from_event(events[0])
+        action_events = tuple(
+            event for event in events
+            if event.event_type is EventType.ACTION_EXECUTED
+            and event.payload.get("effect_key") == body.action_ref
+        )
+        try:
+            evidence = (
+                post_fix_source(incident_id, run, body.action_ref)
+                if post_fix_source is not None and action_events else None
+            )
+        except Exception:  # noqa: BLE001 - a failed telemetry adapter cannot authorize closure
+            evidence = None
+        if not isinstance(evidence, PostFixEvidence):
+            evidence = None
+        if signals_sli is not None and evidence is not None:
+            now = datetime.now(UTC)
+            try:
+                observed_at = datetime.fromisoformat(evidence.observed_at)
+                replay_end = datetime.fromisoformat(run.original_window.end)
+                action_at = datetime.fromisoformat(action_events[-1].occurred_at)
+                if any(value.tzinfo is None for value in (observed_at, replay_end, action_at)):
+                    raise ValueError("Provenance timestamps require a timezone")
+                if (evidence.run_id != run.id or evidence.action_ref != body.action_ref
+                        or evidence.source not in ("telemetry", "fixture-replay")
+                        or not evidence.source_ref or not evidence.samples
+                        or not 0 <= (now - observed_at).total_seconds() <= 300):
+                    raise ValueError("Post-fix evidence is missing, stale, or mismatched")
+                if evidence.source == "fixture-replay":
+                    if (run.adapter_profile != "fixture-corrected"
+                            or evidence.fixture_hash != run.source_hash
+                            or evidence.source_ref != f"fixture:{run.dataset_ref}:post-fix"):
+                        raise ValueError("Fixture replay provenance does not match intake")
+                elif evidence.fixture_hash is not None:
+                    raise ValueError("Telemetry must not carry fixture provenance")
+                source_rows = [
+                    {"window": asdict(item.window), "rows": item.rows}
+                    for item in evidence.samples
+                ]
+                if canonical_payload_digest({"samples": source_rows}) != evidence.source_digest:
+                    raise ValueError("Post-fix evidence digest does not match source rows")
+                for item in evidence.samples:
+                    start = datetime.fromisoformat(item.window.start)
+                    end = datetime.fromisoformat(item.window.end)
+                    window_floor = replay_end if evidence.source == "fixture-replay" else action_at
+                    if (start.tzinfo is None or end.tzinfo is None
+                            or end - start != timedelta(minutes=1)
+                            or start < window_floor
+                            or (evidence.source == "fixture-replay"
+                                and end > replay_end + timedelta(minutes=15))
+                            or (evidence.source == "telemetry"
+                                and end < now - timedelta(minutes=15))
+                            or (evidence.source == "telemetry" and end > observed_at)):
+                        raise ValueError("Post-fix sample is outside its trusted window")
+            except (TypeError, ValueError, OverflowError):
+                evidence = None
+        if signals_sli is not None and evidence is not None:
             context = RunContext(
                 run.id, Scope(environment="post-effect", service=events[0].payload.get("service")),
                 datetime.now(UTC).isoformat(), run.config_version, run.adapter_profile, run.id,
             )
-            for index, item in enumerate(body.post_effect_sli, start=1):
-                window = TimeWindow(item.window_start, item.window_end)
+            for index, item in enumerate(evidence.samples, start=1):
+                window = item.window
                 try:
-                    start = datetime.fromisoformat(window.start)
-                    end = datetime.fromisoformat(window.end)
-                    if (start.tzinfo is None or end.tzinfo is None
-                            or end - start != timedelta(minutes=1)):
-                        raise ValueError("Post-effect window must be one timezone-aware minute")
                     observations, gaps = signals_sli[0](
-                        tuple(item.request_observations), window, context,
+                        item.rows, window, context,
                     )
                     if any(not 0 <= observation.offset_s < 60 for observation in observations):
                         raise ValueError("Observation falls outside post-effect window")
@@ -725,6 +781,15 @@ def create_app(
                     continue
                 sample = signals_sli[1](observations, window, slo_policy, context)
                 samples.append(replace(sample, id=f"{sample.id}-post-{index}"))
+            if len(samples) == len(evidence.samples):
+                provenance = {
+                    "source": evidence.source,
+                    "source_ref": evidence.source_ref,
+                    "source_digest": evidence.source_digest,
+                    "observed_at": evidence.observed_at,
+                    "fixture_hash": evidence.fixture_hash,
+                    "sample_refs": [sample.id for sample in samples],
+                }
         base_policy = app.state.verification_service.default_hold_policy
         override_policy = HoldPolicy(
             min_intervals=(body.min_intervals if body.min_intervals is not None
@@ -747,6 +812,7 @@ def create_app(
             expected_version=expected,
             idempotency_key=key,
             hold_policy=override_policy,
+            provenance=provenance,
         )
         if outcome.status is ReceiptStatus.REFUSED:
             command_response(outcome)

@@ -6,10 +6,11 @@ import json
 import os
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from socket import socket
-from threading import Thread
+from threading import Barrier, Thread
 from uuid import uuid4
 
 import pytest
@@ -34,12 +35,52 @@ from backend.application.alerts import (
 from backend.application.deadman import DeadManMonitor
 from backend.application.intake import project_incident
 from backend.application.worker import OutboxWorker
-from backend.contracts import Actor, ActorRole
+from backend.contracts import Actor, ActorRole, Severity
 
 pytestmark = pytest.mark.skipif(
     "CHA_BAGAN_PG_PASSWORD_FILE" not in os.environ,
     reason="PostgreSQL password file not configured",
 )
+
+
+def test_concurrent_alert_creation_has_one_transition_and_delivery():
+    _install_schema()
+    store = PostgresAlertNotificationStore()
+    entity_key = f"concurrent-{uuid4()}"
+    barrier = Barrier(2)
+
+    def fire():
+        barrier.wait(timeout=5)
+        return store.fire_or_touch_alert(
+            rule_code="CONCURRENT_INTAKE", entity_key=entity_key,
+            severity=Severity.SEV_2, title="Concurrent intake",
+            condition_summary="test", window_seconds=60,
+            recovery_condition="resolved", body="test",
+        )
+
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(lambda _: fire(), range(2)))
+        assert sum(item.newly_changed for item in results) == 1
+        assert results[0].alert["alert_id"] == results[1].alert["alert_id"]
+        with _connect() as conn, conn.cursor() as cur:
+            cur.execute("SELECT count(*) FROM platform_audit.platform_alerts "
+                        "WHERE rule_code = 'CONCURRENT_INTAKE' AND entity_key = %s",
+                        (entity_key,))
+            assert cur.fetchone()[0] == 1
+            cur.execute("SELECT count(*) FROM platform_audit.notification_deliveries "
+                        "WHERE alert_id = %s", (results[0].alert["alert_id"],))
+            assert cur.fetchone()[0] == 1
+    finally:
+        with _connect() as conn, conn.cursor() as cur:
+            cur.execute("DELETE FROM platform_audit.events WHERE stream_id = %s "
+                        "AND body->'payload'->>'entity_key' = %s",
+                        (SYSTEM_ALERT_STREAM, entity_key))
+            cur.execute("DELETE FROM platform_audit.notification_deliveries WHERE alert_id IN "
+                        "(SELECT alert_id FROM platform_audit.platform_alerts "
+                        "WHERE entity_key = %s)", (entity_key,))
+            cur.execute("DELETE FROM platform_audit.platform_alerts WHERE entity_key = %s",
+                        (entity_key,))
 
 
 def test_postgres_three_r13_alerts_stale_worker_queue_age_and_deadman(

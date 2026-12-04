@@ -38,6 +38,14 @@ async function run(): Promise<void> {
   check(Bun.env.CHA_BAGAN_PG_PASSWORD_FILE, "Set CHA_BAGAN_PG_PASSWORD_FILE first");
   await command([...compose, "up", "-d", "--build"]);
   await ready();
+  const readyBackends = new Set<string>();
+  for (let attempt = 0; attempt < 40 && readyBackends.size < 2; attempt++) {
+    const response = await request("/readyz");
+    if (response.status === 200) readyBackends.add(response.headers.get("x-served-by") ?? "");
+    await Bun.sleep(250);
+  }
+  check(readyBackends.has("api-1") && readyBackends.has("api-2"),
+    "both API backends did not become ready before intake");
 
   const ids = Object.fromEntries(await Promise.all(
     ["api-1", "api-2", "worker", "haproxy"].map(async service =>
@@ -100,8 +108,31 @@ async function run(): Promise<void> {
     [raceA.replayed, raceB.replayed].filter(Boolean).length === 1,
   "concurrent duplicate created more than one run");
 
-  await command(["docker", "kill", ids["api-1"]]);
+  const effectKey = `step15-effect-${crypto.randomUUID()}`;
+  const probe = (container: string, operation: string, ...args: string[]) =>
+    command(["docker", "exec", ids[container], "python", "tools/probe_simulated_effect.py",
+      operation, original.incident_id, effectKey, ...args]);
+  let workerPaused = false;
+  let apiKilled = false;
+  let killRestored = false;
   try {
+    await command([...compose, "stop", "worker"]);
+    workerPaused = true;
+    const prepared = JSON.parse(await probe("api-2", "prepare"));
+    const reservations = await Promise.all([
+      probe("api-1", "reserve", String(prepared.version)),
+      probe("api-2", "reserve", String(prepared.version)),
+    ]);
+    const duplicateEffects = reservations.map(value => JSON.parse(value));
+    check(duplicateEffects.every(value => value.status === "pending") &&
+      duplicateEffects.filter(value => value.replayed).length === 1 &&
+      duplicateEffects.every(value => value.effect_key === prepared.effect_key),
+    "cross-container duplicate effect reservation was not idempotent");
+
+    await command(["docker", "kill", ids["api-1"]]);
+    apiKilled = true;
+    await command([...compose, "start", "worker"]);
+    workerPaused = false;
     await Bun.sleep(5000);
     await ready("api-2");
     for (let attempt = 0; attempt < 8; attempt++) {
@@ -117,12 +148,32 @@ async function run(): Promise<void> {
     const replayed = await replay.json();
     check(replayed.replayed === true && replayed.id === original.id,
       "idempotency state disappeared after API kill");
+    let effectApplied = false;
+    let lastEffectStatus: unknown = null;
+    for (let attempt = 0; attempt < 30; attempt++) {
+      const status = JSON.parse(await probe("worker", "status"));
+      lastEffectStatus = status;
+      if (status.admissions === 1 && status.outbox.length === 1 &&
+          status.outbox[0] === "acked" && status.execution === "applied" &&
+          status.action_events === 1 && status.effects === 1) {
+        effectApplied = true;
+        break;
+      }
+      await Bun.sleep(1000);
+    }
+    check(effectApplied, `independent worker effect mismatch: ${JSON.stringify(lastEffectStatus)}`);
+    await probe("api-2", "restore");
+    killRestored = true;
+    await probe("worker", "cleanup");
   } finally {
-    await command([...compose, "up", "-d", "api-1"]);
+    if (workerPaused) await command([...compose, "start", "worker"]);
+    if (apiKilled) await command([...compose, "up", "-d", "api-1"]);
+    if (!killRestored) await probe("api-2", "restore");
   }
   await ready();
   console.log(`PASS failover: ${firstNode} and ${otherNode} served one incident; ` +
-    `api-2 preserved ${original.incident_id} after api-1 kill; worker separate; ports loopback-only`);
+    `api-2 preserved ${original.incident_id} after api-1 kill; ` +
+    `one durable simulated effect; worker separate; ports loopback-only`);
 }
 
 await run();

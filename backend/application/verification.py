@@ -12,7 +12,7 @@ from __future__ import annotations
 import importlib
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Literal
 from uuid import uuid4
 
 from backend.application.commands import PlatformIncidentCommand
@@ -23,10 +23,31 @@ from backend.contracts import (
     Outcome,
     SliEvaluation,
     SyncObservation,
+    TimeWindow,
     Verification,
     VerificationDisposition,
     VerifyRecoveryFn,
 )
+
+
+@dataclass(frozen=True)
+class PostFixSample:
+    window: TimeWindow
+    rows: tuple[dict[str, Any], ...]
+
+
+@dataclass(frozen=True)
+class PostFixEvidence:
+    """Rows and provenance supplied by a server-owned telemetry adapter."""
+
+    run_id: str
+    action_ref: str
+    source: Literal["telemetry", "fixture-replay"]
+    source_ref: str
+    fixture_hash: str | None
+    observed_at: str
+    source_digest: str
+    samples: tuple[PostFixSample, ...]
 
 
 @dataclass(frozen=True)
@@ -182,7 +203,7 @@ class RecoveryVerificationService:
 
         return Verification(
             id=raw.id or f"ver-{uuid4()}",
-            action_ref=raw.action_ref or receipt.effect_key,
+            action_ref=receipt.effect_key,
             cause_removed=raw.cause_removed,
             symptom_resolved=raw.symptom_resolved,
             hold_start=raw.hold_start,
@@ -207,12 +228,18 @@ class RecoveryVerificationService:
         idempotency_key: str,
         hold_policy: HoldPolicy | None = None,
         extra_policy: dict[str, Any] | None = None,
+        provenance: dict[str, Any] | None = None,
     ) -> tuple[Verification, Outcome]:
         policy = hold_policy or self.default_hold_policy
         verification = self.evaluate(
             receipt, sync_observation, post_effect_sli,
             hold_policy=policy, extra_policy=extra_policy,
         )
+        if provenance is None:
+            verification = replace(
+                verification, disposition=VerificationDisposition.UNKNOWN,
+                remaining_gap="POST_FIX_PROVENANCE_UNAVAILABLE",
+            )
         deployment_synced = sync_observation.synced if sync_observation is not None else None
         cmd = CommandRequest(
             command_type="record_verification",
@@ -222,6 +249,7 @@ class RecoveryVerificationService:
                 "verification": verification_to_dict(verification),
                 "deployment_synced": deployment_synced,
                 "policy_version": policy.policy_version,
+                "provenance": provenance or {},
             },
         )
         outcome = self.command_service.handle(cmd, actor, expected_version, idempotency_key)
