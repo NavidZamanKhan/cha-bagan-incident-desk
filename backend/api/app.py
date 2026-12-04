@@ -42,6 +42,7 @@ from backend.adapters.telemetry.runtime import (
     current_trace_id,
     current_traceparent,
 )
+from backend.api.auth import BearerIdentities
 from backend.application.agent_bridge import (
     AgentInvestigationService,
     AgentRunnerFn,
@@ -244,6 +245,8 @@ def create_app(
         raise ValueError("PostgreSQL mode requires CHA_BAGAN_PG_PASSWORD_FILE")
     audit_store = (PostgresAuditStore(project_incident) if backend == "postgres"
                    else MemoryAuditStore(project_incident))
+    auth_file = os.getenv("CHA_BAGAN_AUTH_PRINCIPALS_FILE")
+    identities = BearerIdentities(auth_file) if auth_file else None
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -292,10 +295,9 @@ def create_app(
     resolved_agent_runner = (
         agent_runner if agent_runner is not None else build_deterministic_agent_runner()
     )
-    effective_subjects = (
-        trusted_subjects | frozenset({"agent-local"}) if resolved_agent_runner is not None
-        else trusted_subjects
-    )
+    effective_subjects = trusted_subjects | (identities.subjects if identities else frozenset())
+    if resolved_agent_runner is not None:
+        effective_subjects |= frozenset({"agent-local"})
     def snapshot_for_action(command: CommandRequest, actor: Actor):
         events = audit_store.read(command.incident_id or "")
         if not events:
@@ -624,10 +626,18 @@ def create_app(
     def trusted_actor(request: Request) -> Actor:
         actor = actor_provider(request) if actor_provider else None
         if not isinstance(actor, Actor) or actor.subject not in trusted_subjects:
+            actor = (identities.authenticate(request.headers.get("Authorization"))
+                     if identities is not None else None)
+        if not isinstance(actor, Actor):
             raise HTTPException(403, {"error": ErrorCode.FORBIDDEN.value,
                                       "message": "Trusted actor required",
-                                      "detail": "No verified server-side actor was supplied"})
+                                      "detail": "No verified server-side identity was supplied"})
         return actor
+
+    @app.post("/api/v1/session")
+    def session(request: Request):
+        actor = trusted_actor(request)
+        return jsonable_encoder(actor)
 
     def command_response(outcome: Outcome):
         if outcome.status is not ReceiptStatus.REFUSED:
