@@ -44,6 +44,10 @@ def project_incident(events: tuple[EventEnvelope, ...]) -> IncidentView:
                 decision = HumanDecisionState.REJECTED
             elif kind == "edit":
                 decision = HumanDecisionState.EDITED
+        elif event.event_type is EventType.PLAN_EDITED:
+            decision = HumanDecisionState.EDITED
+        elif event.event_type is EventType.ATTRIBUTION_CORRECTED:
+            decision = HumanDecisionState.TAKEN_OVER
     return IncidentView(
         incident_id=first.stream_id,
         run_id=first.run_id,

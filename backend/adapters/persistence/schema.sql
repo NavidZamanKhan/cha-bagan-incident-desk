@@ -129,3 +129,14 @@ CREATE TABLE IF NOT EXISTS platform_audit.action_admissions (
 );
 CREATE INDEX IF NOT EXISTS action_admissions_hour_idx
     ON platform_audit.action_admissions (admitted_at) WHERE status = 'reserved';
+
+CREATE TABLE IF NOT EXISTS platform_audit.refusal_audit (
+    attempt_id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    incident_id text,
+    command_type text NOT NULL,
+    actor_subject text NOT NULL,
+    idempotency_key text,
+    reason text NOT NULL,
+    detail text,
+    recorded_at timestamptz NOT NULL DEFAULT now()
+);

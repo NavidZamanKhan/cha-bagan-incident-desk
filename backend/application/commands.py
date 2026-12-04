@@ -84,14 +84,17 @@ class PlatformIncidentCommand:
         if kind == "reserve_action":
             guard: GuardTrace | None = None
             snapshot: SafetySnapshot | None = None
-            if self.evaluate_guards and self.snapshot_provider and self.action_provider:
+            authoritative = False
+            if (self.authoritative_guard and self.evaluate_guards
+                    and self.snapshot_provider and self.action_provider):
                 snapshot = self.snapshot_provider(command, actor)
                 action = self.action_provider(command)
                 if snapshot is not None and action is not None:
                     guard = self.evaluate_guards(action, snapshot, {})
+                    authoritative = not bool(getattr(guard, "simulated", False))
             return self.ledger.reserve(
                 command, actor, expected_version, idempotency_key, guard,
-                self.authoritative_guard, self.max_actions_per_hour, snapshot,
+                authoritative, self.max_actions_per_hour, snapshot,
             )
         return Outcome(f"cmd-{uuid4()}", ReceiptStatus.REFUSED,
                        error="INVALID_FIELD", detail="Unknown command")

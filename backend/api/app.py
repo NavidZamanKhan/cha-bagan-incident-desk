@@ -77,7 +77,7 @@ class DecisionRequest(BaseModel):
         if value is None:
             return None
         try:
-            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            parsed = datetime.fromisoformat(value)
         except ValueError as exc:
             raise ValueError("expires_at must be a timezone-aware timestamp") from exc
         if parsed.tzinfo is None:
@@ -160,9 +160,11 @@ def create_app(
     app = FastAPI(title="Cha-Bagan Incident Desk", version="0.1.0", lifespan=lifespan)
     app.state.audit_store = audit_store
     app.state.store_mode = "postgres" if backend == "postgres" else "non-durable-memory"
+    app.state.auth_ledger = (PostgresAuthorization() if backend == "postgres"
+                             else MemoryAuthorization())
     app.state.command_service = PlatformIncidentCommand(
         audit_store,
-        PostgresAuthorization() if backend == "postgres" else MemoryAuthorization(),
+        app.state.auth_ledger,
         trusted_subjects,
     )
 
@@ -405,6 +407,24 @@ def create_app(
                                  payload={"lifecycle": body.lifecycle.value})
         return command_response(app.state.command_service.handle(
             command, actor, if_match, idempotency_key or ""))
+
+    @app.get("/api/v1/controls/kill-switch")
+    def get_kill_switch():
+        return {**app.state.auth_ledger.get_kill_state(),
+                "store_mode": app.state.store_mode}
+
+    @app.get("/api/v1/platform")
+    def platform_health():
+        kill_state = app.state.auth_ledger.get_kill_state()
+        return {
+            "status": "ready" if backend == "postgres" else "degraded",
+            "durable_store": backend == "postgres",
+            "telemetry_mode": "fixture",
+            "kill_switch_enabled": kill_state["kill_enabled"],
+            "kill_version": kill_state["version"],
+            "store_mode": app.state.store_mode,
+            "alerts": [],
+        }
 
     @app.put("/api/v1/controls/kill-switch")
     def kill(body: KillRequest, request: Request,

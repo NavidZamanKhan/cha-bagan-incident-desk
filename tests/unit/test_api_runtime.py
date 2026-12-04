@@ -36,6 +36,12 @@ def test_memory_mode_replay_is_explicit_and_idempotent(monkeypatch):
         incident_id = first.json()["incident_id"]
         assert len(client.get(f"/api/v1/history/{incident_id}").json()["items"]) == 3
         assert client.get(f"/api/v1/incidents/{incident_id}").json()["allowed_actions"] == []
+        kill_state = client.get("/api/v1/controls/kill-switch").json()
+        assert kill_state["kill_enabled"] is True and kill_state["store_mode"] == "non-durable-memory"
+        platform = client.get("/api/v1/platform").json()
+        assert platform["durable_store"] is False
+        assert platform["kill_switch_enabled"] is True
+        assert platform["store_mode"] == "non-durable-memory"
 
 
 def test_errors_use_approved_three_field_body(monkeypatch):
