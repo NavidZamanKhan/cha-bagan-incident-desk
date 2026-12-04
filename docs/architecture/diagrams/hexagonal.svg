@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 900" role="img" aria-label="Hexagonal software architecture">
+    <defs><filter id="shadow" x="-20%" y="-20%" width="140%" height="150%"><feDropShadow dx="0" dy="6" stdDeviation="9" flood-color="#223451" flood-opacity=".08"/></filter>
+      <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0 L10 5 L0 10 Z" fill="#71869D"/></marker></defs>
+    <style>.title{font:700 38px 'Segoe UI',Arial,sans-serif;fill:#17283E}.subtitle{font:17px 'Segoe UI',Arial,sans-serif;fill:#5A7086}
+      .node-title{font:700 18px 'Segoe UI',Arial,sans-serif;fill:#192D42}.body{font:15px 'Segoe UI',Arial,sans-serif;fill:#52677D}
+      .badge{font:700 10px 'Segoe UI',Arial,sans-serif;text-transform:uppercase;letter-spacing:.2px}.note{font:15px 'Segoe UI',Arial,sans-serif;fill:#354B62}</style>
+    <rect width="1600" height="900" fill="#F5F8FC"/><rect x="0" y="0" width="1600" height="11" fill="#087F75"/>
+    <text x="55" y="65" class="title">Hexagonal software architecture</text><text x="55" y="95" class="subtitle">Ports owned by backend/contracts/ | adapter profiles selected in backend/api/app.py</text>
+    <circle cx="1020" cy="53" r="6" fill="#087F75"/><text x="1032" y="58" class="subtitle">implemented</text><circle cx="1157" cy="53" r="6" fill="#3159A7"/><text x="1169" y="58" class="subtitle">simulated</text><circle cx="1294" cy="53" r="6" fill="#AD6B0D"/><text x="1306" y="58" class="subtitle">degraded</text><circle cx="1431" cy="53" r="6" fill="#B4454C"/><text x="1443" y="58" class="subtitle">unavailable</text>
+    <path d="M 295 252.5 C 325 252.5, 325 252.5, 355 252.5" fill="none" stroke="#71869D" stroke-width="2.5"  marker-end="url(#arrow)"/>
+<path d="M 600 252.5 C 632.5 252.5, 632.5 255, 665 255" fill="none" stroke="#71869D" stroke-width="2.5"  marker-end="url(#arrow)"/>
+<path d="M 1030 255 C 1030 218, 1095 218, 1095 181" fill="none" stroke="#71869D" stroke-width="2.5"  marker-end="url(#arrow)"/>
+<path d="M 1030 255 C 1062.5 255, 1062.5 291, 1095 291" fill="none" stroke="#71869D" stroke-width="2.5"  marker-end="url(#arrow)"/>
+<path d="M 1030 515 C 1030 480.5, 1095 480.5, 1095 446" fill="none" stroke="#71869D" stroke-width="2.5"  marker-end="url(#arrow)"/>
+<path d="M 1030 515 C 1030 558, 1095 558, 1095 601" fill="none" stroke="#71869D" stroke-width="2.5"  marker-end="url(#arrow)"/>
+<path d="M 477.5 310 C 585 310, 585 430, 692.5 430" fill="none" stroke="#71869D" stroke-width="2.5"  marker-end="url(#arrow)"/><g><rect x="55" y="195" width="240" height="115" rx="16" fill="#FFFFFF" stroke="#D8E2EC" stroke-width="1.5" filter="url(#shadow)"/>
+      <rect x="55" y="195" width="7" height="115" rx="3" fill="#AD6B0D"/>
+      <text x="74" y="227" class="node-title">Driving edge</text>
+      <text x="74" y="255" class="body">frontend/ polls FastAPI</text><text x="74" y="275" class="body">Bearer UI integration pending</text></g>
+<g><rect x="355" y="195" width="245" height="115" rx="16" fill="#FFFFFF" stroke="#D8E2EC" stroke-width="1.5" filter="url(#shadow)"/>
+      <rect x="355" y="195" width="7" height="115" rx="3" fill="#087F75"/>
+      <text x="374" y="227" class="node-title">API + application</text>
+      <text x="374" y="255" class="body">backend/api/app.py</text><text x="374" y="275" class="body">IncidentCommand, pipeline, Saga</text></g>
+<g><rect x="665" y="170" width="365" height="170" rx="16" fill="#FFFFFF" stroke="#D8E2EC" stroke-width="1.5" filter="url(#shadow)"/>
+      <rect x="665" y="170" width="7" height="170" rx="3" fill="#087F75"/>
+      <text x="684" y="202" class="node-title">Pure core</text>
+      <text x="684" y="230" class="body">domain/signals + safety</text><text x="684" y="250" class="body">intelligence/evidence + agent</text><text x="684" y="270" class="body">contracts/ owns 10 ports</text></g>
+<g><rect x="1095" y="125" width="430" height="112" rx="16" fill="#FFFFFF" stroke="#D8E2EC" stroke-width="1.5" filter="url(#shadow)"/>
+      <rect x="1095" y="125" width="7" height="112" rx="3" fill="#AD6B0D"/>
+      <text x="1114" y="157" class="node-title">Metrics / Log / Trace / Change</text>
+      <text x="1114" y="185" class="body">Fixture-backed queries integrated</text><text x="1114" y="205" class="body">Live post-fix metrics + logs only</text></g>
+<g><rect x="1095" y="235" width="430" height="112" rx="16" fill="#FFFFFF" stroke="#D8E2EC" stroke-width="1.5" filter="url(#shadow)"/>
+      <rect x="1095" y="235" width="7" height="112" rx="3" fill="#087F75"/>
+      <text x="1114" y="267" class="node-title">Reasoning adapters</text>
+      <text x="1114" y="295" class="body">Rules, LLM, fault profiles</text><text x="1114" y="315" class="body">LLM endpoint optional</text></g>
+<g><rect x="1095" y="390" width="430" height="112" rx="16" fill="#FFFFFF" stroke="#D8E2EC" stroke-width="1.5" filter="url(#shadow)"/>
+      <rect x="1095" y="390" width="7" height="112" rx="3" fill="#3159A7"/>
+      <text x="1114" y="422" class="node-title">Remediation adapters</text>
+      <text x="1114" y="450" class="body">Simulated + Gitea GitOps</text><text x="1114" y="470" class="body">Real dispatch disabled</text></g>
+<g><rect x="1095" y="545" width="430" height="112" rx="16" fill="#FFFFFF" stroke="#D8E2EC" stroke-width="1.5" filter="url(#shadow)"/>
+      <rect x="1095" y="545" width="7" height="112" rx="3" fill="#087F75"/>
+      <text x="1114" y="577" class="node-title">Audit / Notification / Clock</text>
+      <text x="1114" y="605" class="body">Postgres store, local notifier</text><text x="1114" y="625" class="body">Physical + replay event clocks</text></g>
+<g><rect x="355" y="430" width="675" height="170" rx="16" fill="#FFFFFF" stroke="#D8E2EC" stroke-width="1.5" filter="url(#shadow)"/>
+      <rect x="355" y="430" width="7" height="170" rx="3" fill="#087F75"/>
+      <text x="374" y="462" class="node-title">Authority boundary</text>
+      <text x="374" y="490" class="body">Agent proposes; IncidentCommand mutates</text><text x="374" y="510" class="body">Human identity + safety chain + version + outbox</text><text x="374" y="530" class="body">Verification needs trusted telemetry and sync</text></g>
+    <rect x="55" y="815" width="1490" height="58" rx="13" fill="#E7EEF5"/><text x="73" y="850" class="note">Core imports only stdlib and contracts; tests/architecture/test_boundaries.py enforces imports. Ports are interfaces, not claims of live wiring.</text>
+    </svg>
