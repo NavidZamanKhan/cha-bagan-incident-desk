@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from uuid import uuid4
 
+from backend.adapters.telemetry.runtime import current_correlation_id, current_trace_id
 from backend.contracts import (
     Actor,
     ActorRole,
@@ -112,7 +113,8 @@ class ReplayIntake:
             event_type=EventType.INCIDENT_DETECTED, schema_version=1,
             occurred_at=now, recorded_at=now,
             actor=Actor(subject="replay-intake", role=ActorRole.SYSTEM),
-            entity_id=incident_id, correlation_id=run.id, run_id=run.id,
+            entity_id=incident_id, correlation_id=current_correlation_id() or run.id,
+            run_id=run.id,
             evidence_refs=tuple(f"ev-{run.id}-metric-{item}" for item in metric_ids),
             payload={"run": {
                 "id": run.id, "dataset_ref": run.dataset_ref, "reading": run.reading.value,
@@ -120,7 +122,8 @@ class ReplayIntake:
                 "original_window": vars(run.original_window), "mapped_window": vars(run.mapped_window),
                 "adapter_profile": run.adapter_profile, "config_version": run.config_version,
                 "status": run.status.value, "seed": run.seed,
-            }, "provenance": "fixture", "provisional": True},
+            }, "provenance": "fixture", "provisional": True,
+                "trace_id": current_trace_id()},
         )
         reservation = CommandReservation(
             scope_key="replay-intake", idempotency_key=key, payload_digest=digest,

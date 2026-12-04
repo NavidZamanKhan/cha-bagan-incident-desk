@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import Any, Literal
 from uuid import uuid4
 
+from backend.adapters.telemetry.runtime import current_correlation_id, current_trace_id, observed
 from backend.contracts import (
     Actor,
     ActorRole,
@@ -110,10 +111,12 @@ class PipelineOrchestrator:
                 stream_version=version + 1, event_type=event_type, schema_version=1,
                 occurred_at=self._event_time or now, recorded_at=now,
                 actor=Actor(subject="pipeline", role=ActorRole.SYSTEM),
-                entity_id=incident_id, correlation_id=run.id, run_id=run.id,
+                entity_id=incident_id, correlation_id=current_correlation_id() or run.id,
+                run_id=run.id,
                 payload={"stage": stage, "stage_status": status,
                          "source": stage_source, "simulated": stage_source == "simulated",
-                         "reason": reason, "gaps": list(gaps), "summary": summary or {}},
+                         "reason": reason, "gaps": list(gaps), "summary": summary or {},
+                         "trace_id": current_trace_id()},
                 evidence_refs=evidence_refs if stage_source != "simulated" else (),
             )
             reservation = CommandReservation(
@@ -128,6 +131,7 @@ class PipelineOrchestrator:
                 continue
         raise StaleVersionError(f"Could not append {stage} after concurrent updates")
 
+    @observed("pipeline")
     def run(
         self, run: Run, incident_id: str,
         observations: tuple[RequestObservation, ...] | None = None,
@@ -149,7 +153,7 @@ class PipelineOrchestrator:
             run_id=run.id, scope=scope,
             as_of=run.original_window.end,
             config_version=run.config_version, adapter_profile=run.adapter_profile,
-            correlation_id=run.id,
+            correlation_id=current_correlation_id() or run.id,
         )
         self._event_time = sim_clock.event_now(context)
         if not intake[0].evidence_refs:

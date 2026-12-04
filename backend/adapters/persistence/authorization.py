@@ -11,6 +11,11 @@ from uuid import uuid4
 from psycopg.types.json import Jsonb
 
 from backend.adapters.persistence._postgres import _connect
+from backend.adapters.telemetry.runtime import (
+    current_correlation_id,
+    current_trace_id,
+    current_traceparent,
+)
 from backend.contracts import (
     Actor,
     ActorRole,
@@ -86,6 +91,8 @@ class OutboxAdmission:
     reason: str | None = None
     command_payload: dict[str, Any] | None = None
     actor: Actor | None = None
+    correlation_id: str | None = None
+    traceparent: str | None = None
 
 
 def _event(stream_id: str, version: int, run_id: str, actor: Actor,
@@ -94,8 +101,9 @@ def _event(stream_id: str, version: int, run_id: str, actor: Actor,
     return EventEnvelope(
         event_id=f"evt-{uuid4()}", stream_id=stream_id, stream_version=version,
         event_type=kind, schema_version=1, occurred_at=now, recorded_at=now,
-        actor=actor, entity_id=stream_id, correlation_id=f"cmd-{uuid4()}",
-        run_id=run_id, payload=payload,
+        actor=actor, entity_id=stream_id,
+        correlation_id=current_correlation_id() or f"cmd-{uuid4()}",
+        run_id=run_id, payload={**payload, "trace_id": current_trace_id()},
     )
 
 
@@ -527,6 +535,8 @@ class PostgresAuthorization:
                     "actor_subject": actor.subject,
                     "actor_role": actor.role.value,
                     "kill_version": kill_version,
+                    "correlation_id": current_correlation_id(),
+                    "traceparent": current_traceparent(),
                 }
                 cur.execute(
                     "INSERT INTO platform_audit.outbox "
@@ -603,7 +613,8 @@ class PostgresAuthorization:
                                   "effect_key": effect_key, "external_execution": False})
                 return OutboxAdmission("refused", outbox_id, incident_id, run_id, effect_key,
                                        action_digest, bool(kill_enabled), int(kill_version),
-                                       int(attempts), reason, command_payload, actor)
+                                       int(attempts), reason, command_payload, actor,
+                                       payload.get("correlation_id"), payload.get("traceparent"))
 
             cur.execute(
                 "SELECT admitted_at, status FROM platform_audit.outbox_executions "
@@ -632,7 +643,8 @@ class PostgresAuthorization:
                 return OutboxAdmission("reconcile_existing", outbox_id, incident_id, run_id,
                                        effect_key, action_digest, bool(kill_enabled),
                                        int(kill_version), int(attempts), None,
-                                       command_payload, actor)
+                                       command_payload, actor,
+                                       payload.get("correlation_id"), payload.get("traceparent"))
 
             # Lock incident stream and revalidate kill-switch, autonomy, and approval atomically.
             cur.execute("SELECT version FROM platform_audit.streams WHERE stream_id = %s FOR UPDATE",
@@ -693,7 +705,8 @@ class PostgresAuthorization:
                                   "simulated": True, "external_execution": False})
                 return OutboxAdmission("refused", outbox_id, incident_id, run_id, effect_key,
                                        action_digest, bool(kill_enabled), int(kill_version),
-                                       int(attempts), reason, command_payload, actor)
+                                       int(attempts), reason, command_payload, actor,
+                                       payload.get("correlation_id"), payload.get("traceparent"))
 
             cur.execute(
                 "UPDATE platform_audit.outbox_executions "
@@ -703,7 +716,8 @@ class PostgresAuthorization:
             )
             return OutboxAdmission("admitted", outbox_id, incident_id, run_id, effect_key,
                                    action_digest, bool(kill_enabled), int(kill_version),
-                                   int(attempts), None, command_payload, actor)
+                                   int(attempts), None, command_payload, actor,
+                                   payload.get("correlation_id"), payload.get("traceparent"))
 
     def complete_outbox_execution(
         self, outbox_id: str, fence: int, worker_id: str, *,

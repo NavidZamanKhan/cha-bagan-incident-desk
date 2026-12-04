@@ -15,6 +15,7 @@ from typing import Any
 from uuid import uuid4
 
 from backend.adapters.persistence.authorization import MemoryAuthorization, PostgresAuthorization
+from backend.adapters.telemetry.runtime import observed
 from backend.application.commands import PlatformIncidentCommand
 from backend.contracts import (
     Actor,
@@ -493,6 +494,7 @@ class AgentInvestigationService:
         self.agent_runner = agent_runner
         self.agent_actor = agent_actor or Actor(subject="agent-local", role=ActorRole.AGENT)
 
+    @observed("agent")
     def investigate(
         self,
         incident_id: str,

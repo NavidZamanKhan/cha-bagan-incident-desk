@@ -9,6 +9,7 @@ from collections.abc import Callable, Mapping
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from pathlib import Path
+from time import perf_counter
 from typing import Annotated, Literal
 from uuid import uuid4
 
@@ -19,11 +20,16 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from starlette.exceptions import HTTPException as StarletteHTTPException
-from starlette.responses import JSONResponse
+from starlette.responses import JSONResponse, Response
 
 from backend.adapters.persistence._postgres import PostgresAuditStore
 from backend.adapters.persistence.authorization import MemoryAuthorization, PostgresAuthorization
 from backend.adapters.persistence.memory import MemoryAuditStore
+from backend.adapters.telemetry.runtime import (
+    configure_telemetry,
+    correlation_scope,
+    current_trace_id,
+)
 from backend.application.agent_bridge import (
     AgentInvestigationService,
     AgentRunnerFn,
@@ -225,8 +231,28 @@ def create_app(
         yield
 
     app = FastAPI(title="Cha-Bagan Incident Desk", version="0.1.0", lifespan=lifespan)
+    app.state.telemetry = configure_telemetry()
     app.state.audit_store = audit_store
     app.state.store_mode = "postgres" if backend == "postgres" else "non-durable-memory"
+
+    @app.middleware("http")
+    async def observe_request(request: Request, call_next):
+        started = perf_counter()
+        outcome = "5xx"
+        with correlation_scope(request.headers.get("X-Correlation-ID")) as correlation_id, \
+                app.state.telemetry.span("platform.api") as span:
+            try:
+                response = await call_next(request)
+                outcome = f"{response.status_code // 100}xx"
+                if span is not None:
+                    route = request.scope.get("route")
+                    span.set_attribute("http.route", getattr(route, "path", "unmatched"))
+                    span.set_attribute("http.response.status_code", response.status_code)
+                response.headers["X-Correlation-ID"] = correlation_id
+                response.headers["X-Trace-ID"] = current_trace_id() or ""
+                return response
+            finally:
+                app.state.telemetry.record("api", outcome, perf_counter() - started)
     app.state.auth_ledger = (PostgresAuthorization() if backend == "postgres"
                              else MemoryAuthorization(audit_store))
     resolved_agent_runner = (
@@ -359,6 +385,13 @@ def create_app(
     @app.get("/livez")
     def livez():
         return {"status": "ok", "service": "cha-bagan-incident-desk"}
+
+    @app.get("/metrics")
+    def metrics():
+        content = app.state.telemetry.metrics_text()
+        if content is None:
+            raise HTTPException(503, "Prometheus metrics dependency unavailable")
+        return Response(content, media_type="text/plain; version=0.0.4; charset=utf-8")
 
     @app.get("/readyz")
     def readyz():
@@ -706,25 +739,32 @@ def create_app(
     def platform_health():
         kill_state = app.state.auth_ledger.get_kill_state()
         worker_health = app.state.auth_ledger.get_worker_health()
+        telemetry_health = app.state.telemetry.status()
         alerts: list[dict[str, object]] = []
-        if backend == "postgres":
-            if worker_health["outbox_pending"] > 0 and worker_health["workers_active"] == 0:
-                alerts.append({
-                    "code": "WORKER_UNAVAILABLE",
-                    "severity": "warning",
-                    "detail": "Pending outbox work with no active worker heartbeat",
-                })
-            if worker_health["outbox_ambiguous"] > 0:
-                alerts.append({
-                    "code": "AMBIGUOUS_OUTBOX_EFFECTS",
-                    "severity": "critical",
-                    "detail": "One or more outbox executions require operator reconciliation",
-                })
+        if backend == "postgres" and worker_health["outbox_pending"] > 0 and worker_health["workers_active"] == 0:
+            alerts.append({
+                "code": "WORKER_UNAVAILABLE",
+                "severity": "warning",
+                "detail": "Pending outbox work with no active worker heartbeat",
+            })
+        if backend == "postgres" and worker_health["outbox_ambiguous"] > 0:
+            alerts.append({
+                "code": "AMBIGUOUS_OUTBOX_EFFECTS",
+                "severity": "critical",
+                "detail": "One or more outbox executions require operator reconciliation",
+            })
+        if (telemetry_health["trace_delivery"] in ("failed", "dependencies_missing")
+                or telemetry_health["collector_reachable"] is False):
+            alerts.append({
+                "code": "TELEMETRY_UNAVAILABLE", "severity": "warning",
+                "detail": "OpenTelemetry export is not currently verified",
+            })
         status = ("ready" if backend == "postgres" and not alerts else "degraded")
         return {
             "status": status,
             "durable_store": backend == "postgres",
-            "telemetry_mode": "fixture",
+            "telemetry_mode": telemetry_health["mode"],
+            "telemetry": telemetry_health,
             "kill_switch_enabled": kill_state["kill_enabled"],
             "kill_version": kill_state["version"],
             "store_mode": app.state.store_mode,
