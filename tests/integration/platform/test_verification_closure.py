@@ -12,16 +12,129 @@ from fastapi.testclient import TestClient
 from backend.adapters.persistence._postgres import _connect, _install_schema
 from backend.adapters.persistence.authorization import PostgresAuthorization
 from backend.api.app import create_app
+from backend.application.postfix_live import LivePostFixSource
 from backend.application.verification import PostFixEvidence, PostFixSample
 from backend.contracts import (
     Actor,
     ActorRole,
     CommandRequest,
+    DataQuality,
     EventType,
+    Gap,
+    LogRecord,
+    MetricPoint,
+    MetricSeries,
+    Page,
     ReceiptStatus,
+    Result,
+    SeriesSet,
+    SyncObservation,
     TimeWindow,
     canonical_payload_digest,
 )
+
+
+class _LiveLogs:
+    def __init__(self, errors: int = 0, outage: bool = False):
+        self.errors = errors
+        self.outage = outage
+
+    def search(self, spec, window, cursor, context):
+        if self.outage:
+            return Result(gap=Gap("LOG_UNAVAILABLE", "test", True, "outage"))
+        start = datetime.fromisoformat(window.start)
+        records = tuple(LogRecord(
+            id=f"log-{start.isoformat()}-{i}", run_id=context.run_id,
+            source_ref=f"test:{start.isoformat()}:{i}",
+            observed_at=(start + timedelta(seconds=i)).isoformat(),
+            severity="info", body="request", request_id=f"{start.isoformat()}:{i}",
+            attributes={"service": spec.scope.service, "route": spec.scope.route or "/v1/payments/charge",
+                        "outcome": "error" if i < self.errors else "success"},
+        ) for i in range(10) if start.second == 0)
+        return Result(value=Page(records))
+
+
+class _LiveMetrics:
+    def __init__(self, errors: int = 0, outage: bool = False):
+        self.errors = errors
+        self.outage = outage
+
+    def range(self, spec, context):
+        if self.outage:
+            return Result(gap=Gap("METRIC_UNAVAILABLE", "test", True, "outage"))
+        count = self.errors if spec.metric_name == "http_requests_errors_total" else 10
+        series = MetricSeries(spec.metric_name, "counter", {"run_id": context.run_id},
+                              (MetricPoint(spec.window.end, float(count)),), 60, 1.0)
+        return Result(value=SeriesSet((series,), spec.window, DataQuality.MEASURED))
+
+
+@pytest.mark.parametrize("variant", ("success", "scenario-m", "logs-outage", "metrics-outage", "wrong-provenance"))
+def test_live_postfix_authority_and_closure(variant):
+    _install_schema()
+    lead = Actor("live-lead", ActorRole.SRE_LEAD)
+    ledger = PostgresAuthorization()
+    errors = 1 if variant == "scenario-m" else 0
+    source = LivePostFixSource(_LiveMetrics(errors, variant == "metrics-outage"),
+                               _LiveLogs(errors, variant == "logs-outage"))
+
+    def live_source(incident_id, run, action, scope):
+        evidence = source(incident_id, run, action, scope)
+        if variant == "wrong-provenance" and evidence is not None:
+            return replace(evidence, action_receipt_digest="wrong-digest")
+        return evidence
+
+    def sync_source(_incident_id, _run, action):
+        return SyncObservation(action.payload["target"], action.payload["desired_sha"],
+                               action.payload["desired_sha"], True, datetime.now(UTC).isoformat())
+
+    client = TestClient(create_app(actor_provider=lambda _r: lead,
+                                   trusted_subjects=frozenset({lead.subject}),
+                                   live_post_fix_source=live_source,
+                                   trusted_sync_source=sync_source))
+    key = f"live-postfix-{uuid4()}"
+    incident_id = None
+    try:
+        run = client.post("/api/v1/runs", json={"dataset_ref": "corrected/scenario-A.compact.json"},
+                          headers={"Idempotency-Key": key}).json()
+        incident_id = run["incident_id"]
+        _advance_to_verifying(ledger, incident_id, run["id"], lead, "eff-live")
+        with _connect() as conn, conn.cursor() as cur:
+            ledger._append(cur, incident_id, run["id"], lead, EventType.ACTION_EXECUTED,
+                           {"effect_key": "eff-live", "simulated": False,
+                            "external_execution": True, "target": "ledger-service",
+                            "provider_ref": "server-receipt", "desired_sha": "sha-good",
+                            "applied_at": (datetime.now(UTC) - timedelta(minutes=6)).isoformat()})
+        verified = client.post(f"/api/v1/incidents/{incident_id}/verification",
+                               json={"action_ref": "eff-live", "target": "client-spoof",
+                                     "sync_observation": _sync_payload(),
+                                     "post_effect_sli": _samples_payload()},
+                               headers={"Idempotency-Key": f"{key}-verify"})
+        assert verified.status_code == 200, verified.text
+        body = verified.json()
+        if variant == "success":
+            assert body["disposition"] == "pass", (body["remaining_gap"], body["sli_refs"])
+            view = client.get(f"/api/v1/incidents/{incident_id}").json()
+            closed = client.post(f"/api/v1/incidents/{incident_id}/closure",
+                                 json={"verified_ref": body["id"], "rationale": "Live post-fix recovered"},
+                                 headers={"If-Match": str(view["version"]),
+                                          "Idempotency-Key": f"{key}-close"})
+            assert closed.status_code == 200, closed.text
+            with _connect() as conn, conn.cursor() as cur:
+                cur.execute("SELECT provenance FROM platform_audit.verifications WHERE incident_id = %s "
+                            "ORDER BY recorded_at DESC LIMIT 1", (incident_id,))
+                provenance = cur.fetchone()[0]
+            assert provenance["action_receipt_digest"]
+            assert provenance["metric_digest"]
+        else:
+            assert body["disposition"] == ("hold" if variant == "scenario-m" else "unknown"), body
+            view = client.get(f"/api/v1/incidents/{incident_id}").json()
+            closed = client.post(f"/api/v1/incidents/{incident_id}/closure",
+                                 json={"verified_ref": body["id"], "rationale": "Not verified"},
+                                 headers={"If-Match": str(view["version"]),
+                                          "Idempotency-Key": f"{key}-close"})
+            assert closed.status_code == 409
+    finally:
+        _cleanup_incident(incident_id)
 
 
 def _advance_to_verifying(ledger: PostgresAuthorization, incident_id: str, run_id: str,

@@ -21,6 +21,7 @@ from backend.contracts import (
     CommandRequest,
     EffectReceipt,
     Outcome,
+    Scope,
     SliEvaluation,
     SyncObservation,
     TimeWindow,
@@ -48,6 +49,11 @@ class PostFixEvidence:
     observed_at: str
     source_digest: str
     samples: tuple[PostFixSample, ...]
+    incident_id: str | None = None
+    action_event_id: str | None = None
+    action_receipt_digest: str | None = None
+    scope: Scope | None = None
+    metric_digest: str | None = None
 
 
 @dataclass(frozen=True)

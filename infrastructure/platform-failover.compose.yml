@@ -12,6 +12,8 @@ x-platform-app: &platform-app
     CHA_BAGAN_PG_PASSWORD_FILE: /run/secrets/postgres_password
     CHA_BAGAN_AUTH_PRINCIPALS_FILE: /run/secrets/auth_principals
     CHA_BAGAN_PIPELINE_PROFILE: signals_real
+    CHA_BAGAN_POSTFIX_PROMETHEUS_URL: http://host.docker.internal:9090
+    CHA_BAGAN_POSTFIX_LOKI_URL: http://host.docker.internal:3100
   volumes:
     - type: bind
       source: ${CHA_BAGAN_PG_PASSWORD_FILE:?Set the local password file path}
