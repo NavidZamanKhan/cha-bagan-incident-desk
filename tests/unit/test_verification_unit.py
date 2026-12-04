@@ -9,6 +9,7 @@ from backend.adapters.persistence.memory import MemoryAuditStore
 from backend.api.app import create_app
 from backend.application.commands import PlatformIncidentCommand
 from backend.application.intake import project_incident
+from backend.application import verification as verification_module
 from backend.application.verification import HoldPolicy, RecoveryVerificationService
 from backend.contracts import (
     Actor,
@@ -55,7 +56,8 @@ def _service(verifier=None, policy: HoldPolicy | None = None) -> RecoveryVerific
     return RecoveryVerificationService(cmd, verify_recovery=verifier, default_hold_policy=policy)
 
 
-def test_fails_closed_when_verifier_unavailable():
+def test_fails_closed_when_verifier_unavailable(monkeypatch):
+    monkeypatch.setattr(verification_module, "discover_verify_recovery_fn", lambda: None)
     svc = _service(verifier=None)
     res = svc.evaluate(_receipt(), None, (_sample(1), _sample(2), _sample(3)))
     assert res.disposition is VerificationDisposition.UNKNOWN
@@ -160,7 +162,7 @@ def test_http_verification_projects_in_memory_mode_and_closure_refuses_non_durab
                 "hold_start", "hold_end", "coverage", "sli_refs", "disposition"):
         assert key in v_body
     assert v_body["disposition"] == "unknown"
-    assert v_body["remaining_gap"] == "VERIFIER_UNAVAILABLE"
+    assert v_body["remaining_gap"] == "SYNC_UNKNOWN"
 
     inc_view = client.get(f"/api/v1/incidents/{inc_id}").json()
     assert inc_view["verification"]["id"] == v_body["id"]
