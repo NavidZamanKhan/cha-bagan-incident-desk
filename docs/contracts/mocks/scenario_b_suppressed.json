@@ -1,0 +1,66 @@
+{
+  "run_id": "mock-B",
+  "incident_id": null,
+  "decision": "NO_FAST_PAGE",
+  "sli": {
+    "id": "mock-sli-B",
+    "scope": {
+      "environment": "prod",
+      "service": "ledger-service",
+      "route": null,
+      "merchant": null,
+      "pod": null,
+      "reporter": null,
+      "cluster": "prod-sylhet-1",
+      "subset": "stable"
+    },
+    "objective": 0.999,
+    "method": "occurrences",
+    "window": {
+      "start": "2026-12-02T20:00:00Z",
+      "end": "2026-12-02T20:05:00Z",
+      "step_s": 1
+    },
+    "good": 25740,
+    "bad": 18,
+    "total": 25758,
+    "unit": "requests",
+    "coverage": 1.0,
+    "quality": "partial",
+    "config_version": "slo-v1",
+    "exclusions": [
+      {
+        "rule": "active_canary",
+        "removed_total": 4242,
+        "removed_bad": 4242
+      }
+    ],
+    "tiers": [
+      {
+        "tier_name": "fast_burn_5m_1h",
+        "short_window_s": 300,
+        "long_window_s": 3600,
+        "good_short": 25740,
+        "bad_short": 18,
+        "total_short": 25758,
+        "burn_short": 0.698811,
+        "good_long": null,
+        "bad_long": null,
+        "total_long": null,
+        "burn_long": null,
+        "threshold": 14.4,
+        "page_decision": false,
+        "action": null
+      }
+    ],
+    "budget": {
+      "horizon_s": 2592000,
+      "allowance": 0.001,
+      "spent": null,
+      "remaining": null,
+      "basis": "partial"
+    }
+  },
+  "gaps": ["LONG_WINDOW_MISSING"],
+  "allowed_actions": []
+}

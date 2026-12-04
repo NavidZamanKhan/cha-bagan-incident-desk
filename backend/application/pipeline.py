@@ -1,0 +1,275 @@
+"""Bounded, event-backed eight-stage replay orchestration."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any, Literal
+from uuid import uuid4
+
+from backend.contracts import (
+    Actor,
+    ActorRole,
+    Anomaly,
+    AttributeFn,
+    Attribution,
+    AttributionDecision,
+    AuditStore,
+    ChangeRecord,
+    CommandReservation,
+    CorrelateFn,
+    DataQuality,
+    EvaluateSliFn,
+    EventEnvelope,
+    EventType,
+    EvidenceBundle,
+    NormalizeRequestsFn,
+    Precedents,
+    Queries,
+    RequestObservation,
+    Run,
+    RunContext,
+    SimulationClock,
+    SliEvaluation,
+    StaleVersionError,
+    SystemClock,
+    canonical_payload_digest,
+)
+
+STAGES = ("collect", "observe", "correlate", "attribute", "decide", "remediate", "verify", "learn")
+
+
+@dataclass(frozen=True)
+class PipelineComponents:
+    """Injected approved callables; mode controls whether outputs are authoritative."""
+
+    queries: Queries
+    mode: Literal["simulated", "integrated"] = "simulated"
+    normalize_requests: NormalizeRequestsFn | None = None
+    evaluate_sli: EvaluateSliFn | None = None
+    correlate: CorrelateFn | None = None
+    attribute: AttributeFn | None = None
+
+
+def pipeline_progress(events: tuple[EventEnvelope, ...]) -> dict:
+    latest: dict[str, dict] = {}
+    for event in events:
+        payload = event.payload
+        stage = payload.get("stage")
+        if stage in STAGES:
+            latest[stage] = {
+                "stage": stage,
+                "status": payload["stage_status"],
+                "source": payload["source"],
+                "reason": payload.get("reason"),
+                "gaps": payload.get("gaps", []),
+                "event_id": event.event_id,
+            }
+    items = []
+    blocked = False
+    for stage in STAGES:
+        item = latest.get(stage)
+        if item is None:
+            item = {"stage": stage, "status": "blocked" if blocked else "pending",
+                    "source": None, "reason": None, "gaps": [], "event_id": None}
+        items.append(item)
+        if item["status"] in ("stopped", "failed"):
+            blocked = True
+    terminal = next((item["reason"] for item in reversed(items)
+                     if item["status"] in ("stopped", "failed")), None)
+    return {"stages": items, "termination_reason": terminal,
+            "remediation_enabled": False}
+
+
+class PipelineOrchestrator:
+    def __init__(self, store: AuditStore, components: PipelineComponents) -> None:
+        self.store = store
+        self.components = components
+        self.wall_clock = SystemClock()
+        self._event_time: str | None = None
+
+    def _record(
+        self, incident_id: str, run: Run, stage: str, event_type: EventType,
+        status: str, *, reason: str | None = None, gaps: tuple[str, ...] = (),
+        evidence_refs: tuple[str, ...] = (),
+        source: str | None = None,
+        summary: dict | None = None,
+    ) -> None:
+        scope = f"pipeline:{incident_id}"
+        key = f"{run.config_version}:{self.components.mode}:{stage}"
+        if self.store.lookup_command(scope, key) is not None:
+            return
+        digest = canonical_payload_digest({"stage": stage, "mode": self.components.mode,
+                                           "config_version": run.config_version})
+        for _ in range(3):
+            events = self.store.read(incident_id)
+            version = events[-1].stream_version
+            now = self.wall_clock.now_utc()
+            stage_source = source or self.components.mode
+            event = EventEnvelope(
+                event_id=f"evt-{uuid4()}", stream_id=incident_id,
+                stream_version=version + 1, event_type=event_type, schema_version=1,
+                occurred_at=self._event_time or now, recorded_at=now,
+                actor=Actor(subject="pipeline", role=ActorRole.SYSTEM),
+                entity_id=incident_id, correlation_id=run.id, run_id=run.id,
+                payload={"stage": stage, "stage_status": status,
+                         "source": stage_source, "simulated": stage_source == "simulated",
+                         "reason": reason, "gaps": list(gaps), "summary": summary or {}},
+                evidence_refs=evidence_refs if stage_source != "simulated" else (),
+            )
+            reservation = CommandReservation(
+                scope_key=scope, idempotency_key=key, payload_digest=digest,
+                command_id=f"cmd-{uuid4()}", status="applied",
+                outcome_payload={"event_id": event.event_id},
+            )
+            try:
+                self.store.commit(incident_id, version, (event,), (reservation,))
+                return
+            except StaleVersionError:
+                continue
+        raise StaleVersionError(f"Could not append {stage} after concurrent updates")
+
+    def run(
+        self, run: Run, incident_id: str,
+        observations: tuple[RequestObservation, ...] | None = None,
+        changes: tuple[ChangeRecord, ...] = (),
+        source_rows: tuple[dict[str, Any], ...] | None = None,
+    ) -> dict:
+        intake = self.store.read(incident_id)
+        if not intake or intake[0].run_id != run.id:
+            raise ValueError("Run and incident do not match persisted intake")
+        if any(
+            event.payload.get("source") == self.components.mode
+            and event.payload.get("stage_status") in ("stopped", "failed")
+            for event in intake
+        ):
+            return pipeline_progress(intake)
+        sim_clock = SimulationClock(event_start=run.original_window.end)
+        scope = self.store.load_projection(incident_id).scope
+        context = RunContext(
+            run_id=run.id, scope=scope,
+            as_of=run.original_window.end,
+            config_version=run.config_version, adapter_profile=run.adapter_profile,
+            correlation_id=run.id,
+        )
+        self._event_time = sim_clock.event_now(context)
+        if not intake[0].evidence_refs:
+            self._record(incident_id, run, "collect", EventType.STAGE_STOPPED, "stopped",
+                         reason="NO_FIXTURE_EVIDENCE", gaps=("NO_FIXTURE_EVIDENCE",),
+                         source="fixture")
+            return pipeline_progress(self.store.read(incident_id))
+        normalization_gaps: tuple[str, ...] = ()
+        if observations is None and source_rows is not None and self.components.normalize_requests:
+            try:
+                observations, normalization_gaps = self.components.normalize_requests(
+                    source_rows, run.original_window, context,
+                )
+                if not all(isinstance(item, RequestObservation) and item.run_id == run.id
+                           for item in observations):
+                    raise TypeError("Normalizer returned incompatible observations")
+            except Exception as exc:  # noqa: BLE001 - injected stage may raise any exception
+                self._record(incident_id, run, "collect", EventType.STAGE_STOPPED, "failed",
+                             reason=f"STAGE_ERROR:{type(exc).__name__}",
+                             gaps=("STAGE_ERROR",), source="fixture")
+                return pipeline_progress(self.store.read(incident_id))
+        self._record(incident_id, run, "collect", EventType.EVIDENCE_LINKED, "complete",
+                     evidence_refs=intake[0].evidence_refs, source="fixture",
+                     gaps=normalization_gaps,
+                     summary={"evidence_count": len(intake[0].evidence_refs),
+                              "normalized_count": len(observations) if observations else 0,
+                              "normalization_source": self.components.mode if source_rows else None})
+        if observations is None or self.components.evaluate_sli is None:
+            reason = ("NORMALIZED_REQUESTS_UNAVAILABLE" if observations is None
+                      else "SIGNAL_ENGINE_UNAVAILABLE")
+            self._record(incident_id, run, "observe", EventType.STAGE_STOPPED,
+                         "stopped", reason=reason, gaps=(reason,))
+            return pipeline_progress(self.store.read(incident_id))
+        try:
+            sli: SliEvaluation = self.components.evaluate_sli(
+                observations, run.original_window, {}, context,
+            )
+            if not isinstance(sli, SliEvaluation) or sli.total is None or sli.bad is None:
+                raise ValueError("Observe returned no typed SLI population")
+        except Exception as exc:  # noqa: BLE001 - injected stage may raise any exception
+            self._record(incident_id, run, "observe", EventType.STAGE_STOPPED, "failed",
+                         reason=f"STAGE_ERROR:{type(exc).__name__}", gaps=("STAGE_ERROR",))
+            return pipeline_progress(self.store.read(incident_id))
+        if sli.quality is DataQuality.UNAVAILABLE:
+            self._record(incident_id, run, "observe", EventType.STAGE_STOPPED,
+                         "stopped", reason="SLI_UNAVAILABLE", gaps=("SLI_UNAVAILABLE",))
+            return pipeline_progress(self.store.read(incident_id))
+        simulated_output = (
+            self.components.mode == "simulated" or sli.quality is not DataQuality.MEASURED
+        )
+        self._record(incident_id, run, "observe", EventType.INDICATOR_COMPUTED,
+                     "simulated" if simulated_output else "complete",
+                     source="simulated" if simulated_output else "integrated",
+                     summary={"sli_id": sli.id, "good": sli.good, "bad": sli.bad,
+                              "total": sli.total, "coverage": sli.coverage,
+                              "quality": sli.quality.value})
+        if sli.bad == 0:
+            self._record(incident_id, run, "correlate", EventType.STAGE_STOPPED,
+                         "stopped", reason="NO_OBSERVED_ANOMALY")
+            return pipeline_progress(self.store.read(incident_id))
+        if self.components.correlate is None:
+            self._record(incident_id, run, "correlate", EventType.STAGE_STOPPED,
+                         "stopped", reason="CORRELATOR_UNAVAILABLE",
+                         gaps=("CORRELATOR_UNAVAILABLE",))
+            return pipeline_progress(self.store.read(incident_id))
+        anomaly = Anomaly(
+            id=f"anomaly-{run.id}", run_id=run.id, scope=context.scope,
+            window=run.original_window, observed_at=context.as_of,
+            reason_code="SLI_BAD_REQUESTS", quality=sli.quality,
+            sli_evaluation=sli,
+        )
+        try:
+            bundle: EvidenceBundle = self.components.correlate(
+                anomaly, self.components.queries, context,
+            )
+            if not isinstance(bundle, EvidenceBundle) or bundle.run_id != run.id:
+                raise ValueError("Correlator returned incompatible evidence")
+        except Exception as exc:  # noqa: BLE001 - injected stage may raise any exception
+            self._record(incident_id, run, "correlate", EventType.STAGE_STOPPED, "failed",
+                         reason=f"STAGE_ERROR:{type(exc).__name__}", gaps=("STAGE_ERROR",))
+            return pipeline_progress(self.store.read(incident_id))
+        gaps = tuple(item.code for item in bundle.missing)
+        self._record(incident_id, run, "correlate", EventType.EVIDENCE_LINKED,
+                     "simulated" if simulated_output else "complete",
+                     gaps=gaps, evidence_refs=tuple(item.id for item in bundle.evidence),
+                     source="simulated" if simulated_output else "integrated",
+                     summary={"bundle_id": bundle.id, "evidence_count": len(bundle.evidence)})
+        if self.components.attribute is None:
+            self._record(incident_id, run, "attribute", EventType.STAGE_STOPPED,
+                         "stopped", reason="ATTRIBUTOR_UNAVAILABLE",
+                         gaps=("ATTRIBUTOR_UNAVAILABLE",))
+            return pipeline_progress(self.store.read(incident_id))
+        try:
+            attribution: Attribution = self.components.attribute(
+                bundle, changes, Precedents(), context,
+            )
+            if not isinstance(attribution, Attribution):
+                raise TypeError("Attributor returned incompatible result")
+        except Exception as exc:  # noqa: BLE001 - injected stage may raise any exception
+            self._record(incident_id, run, "attribute", EventType.STAGE_STOPPED, "failed",
+                         reason=f"STAGE_ERROR:{type(exc).__name__}", gaps=("STAGE_ERROR",))
+            return pipeline_progress(self.store.read(incident_id))
+        if simulated_output or not bundle.evidence or gaps:
+            self._record(incident_id, run, "attribute", EventType.STAGE_STOPPED,
+                         "simulated" if simulated_output else "stopped",
+                         reason="SIMULATION_ONLY" if simulated_output else "EVIDENCE_INSUFFICIENT",
+                         gaps=gaps or (() if simulated_output else ("EVIDENCE_INSUFFICIENT",)),
+                         source="simulated" if simulated_output else "integrated",
+                         summary={"attribution_id": attribution.id,
+                                  "decision": attribution.decision.value})
+        elif attribution.decision is AttributionDecision.CONFIRMED:
+            self._record(incident_id, run, "attribute", EventType.CAUSE_ATTRIBUTED, "complete",
+                         summary={"attribution_id": attribution.id,
+                                  "decision": attribution.decision.value},
+                         evidence_refs=tuple(item.id for item in bundle.evidence))
+        else:
+            self._record(incident_id, run, "attribute", EventType.CAUSE_DECLINED, "complete",
+                         reason=attribution.decision.value,
+                         summary={"attribution_id": attribution.id,
+                                  "decision": attribution.decision.value})
+        self._record(incident_id, run, "decide", EventType.STAGE_STOPPED, "stopped",
+                     reason="AUTHORIZATION_NOT_IMPLEMENTED")
+        return pipeline_progress(self.store.read(incident_id))

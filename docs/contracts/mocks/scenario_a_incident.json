@@ -1,0 +1,145 @@
+{
+  "incident_id": "mock-inc-A",
+  "run_id": "mock-A",
+  "as_of": "2026-12-02T20:05:00Z",
+  "version": 3,
+  "lifecycle": "ATTRIBUTED",
+  "processing": "completed",
+  "decision": "pending",
+  "severity": "SEV-1",
+  "severity_reason": "4260 user-visible failed requests out of 30000 (14.20%) in 5m window; 142.0x short-window burn.",
+  "scope": {
+    "environment": "prod",
+    "service": "ledger-service",
+    "route": "/v1/payments/authorize",
+    "merchant": null,
+    "pod": null,
+    "reporter": null,
+    "cluster": "prod-sylhet-1",
+    "subset": null
+  },
+  "impact": {
+    "observed": "4260 of 30000 requests failed (14.2%)",
+    "potential": "Full ledger-service downstream pool saturation",
+    "users_failed_requests": 4260,
+    "merchant_count": null,
+    "attempts": 30000,
+    "amplification": 1.0
+  },
+  "sli_refs": ["mock-sli-A"],
+  "attribution": {
+    "id": "mock-attr-A",
+    "decision": "proposed",
+    "ranked_candidates": {
+      "candidates": [
+        {
+          "id": "mock-cand-A-1",
+          "mechanism": "http1_pending_overflow",
+          "entity": "DestinationRule/ledger-service",
+          "field": "trafficPolicy.connectionPool.tcp.maxConnections",
+          "previous": "200",
+          "current": "20",
+          "change_ref": "a41f9c2",
+          "fields": [
+            {
+              "entity": "DestinationRule/ledger-service",
+              "field": "trafficPolicy.connectionPool.tcp.maxConnections",
+              "previous": "200",
+              "current": "20",
+              "change_ref": "a41f9c2",
+              "evidence_refs": ["mock-ev-A-chg"]
+            },
+            {
+              "entity": "DestinationRule/ledger-service",
+              "field": "trafficPolicy.connectionPool.http.http1MaxPendingRequests",
+              "previous": "1024",
+              "current": "10",
+              "change_ref": "a41f9c2",
+              "evidence_refs": ["mock-ev-A-chg"]
+            }
+          ],
+          "score": 0.96,
+          "support": ["mock-ev-A-met", "mock-ev-A-log", "mock-ev-A-chg"],
+          "against": [],
+          "missing": []
+        }
+      ],
+      "ranking_version": "v1",
+      "ranking_basis": "deterministic_feature_order"
+    },
+    "findings": [
+      {
+        "entity": "DestinationRule/ledger-service",
+        "field": "trafficPolicy.connectionPool.tcp.maxConnections",
+        "previous": "200",
+        "current": "20",
+        "change_ref": "a41f9c2",
+        "evidence_refs": ["mock-ev-A-chg"]
+      },
+      {
+        "entity": "DestinationRule/ledger-service",
+        "field": "trafficPolicy.connectionPool.http.http1MaxPendingRequests",
+        "previous": "1024",
+        "current": "10",
+        "change_ref": "a41f9c2",
+        "evidence_refs": ["mock-ev-A-chg"]
+      }
+    ],
+    "reason": "Same-commit CFG-014 and CFG-014b pool tightening matches 503 UO pending overflow.",
+    "alternative": null,
+    "reviewer": null,
+    "correction_ref": null
+  },
+  "plans": [],
+  "verification": null,
+  "budget": {
+    "horizon_s": 2592000,
+    "allowance": 0.001,
+    "spent": null,
+    "remaining": null,
+    "basis": "partial"
+  },
+  "gaps": ["LONG_WINDOW_MISSING"],
+  "degraded_sources": [],
+  "allowed_actions": ["request_review"],
+  "sli_summary": {
+    "id": "mock-sli-A",
+    "scope": { "environment": "prod", "service": "ledger-service" },
+    "objective": 0.999,
+    "method": "occurrences",
+    "window": { "start": "2026-12-02T20:00:00Z", "end": "2026-12-02T20:05:00Z", "step_s": 1 },
+    "good": 25740,
+    "bad": 4260,
+    "total": 30000,
+    "unit": "requests",
+    "coverage": 1.0,
+    "quality": "partial",
+    "config_version": "slo-v1",
+    "exclusions": [],
+    "tiers": [
+      {
+        "tier_name": "fast_burn_5m_1h",
+        "short_window_s": 300,
+        "long_window_s": 3600,
+        "good_short": 25740,
+        "bad_short": 4260,
+        "total_short": 30000,
+        "burn_short": 142.0,
+        "good_long": null,
+        "bad_long": null,
+        "total_long": null,
+        "burn_long": null,
+        "threshold": 14.4,
+        "page_decision": null,
+        "action": "request_review"
+      }
+    ],
+    "budget": {
+      "horizon_s": 2592000,
+      "allowance": 0.001,
+      "spent": null,
+      "remaining": null,
+      "basis": "partial"
+    }
+  }
+}
