@@ -7,6 +7,7 @@ Never fabricates impact, correlation, attribution, safety guards, or recovery ve
 from __future__ import annotations
 
 import importlib
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -30,6 +31,26 @@ def _parse_utc(ts: str) -> datetime:
 
 def build_signals_sli_callables() -> tuple[Any, Any] | None:
     """Return `(normalize_requests, evaluate_sli)` backed by Tahmid's merged SLI engine if present."""
+    try:
+        norm_mod = importlib.import_module("backend.adapters.telemetry.normalize")
+        eval_mod = importlib.import_module("backend.domain.signals.evaluation")
+        raw_eval = eval_mod.evaluate_sli
+
+        def wrapped_evaluate_sli(
+            observations: tuple[RequestObservation, ...],
+            window: TimeWindow,
+            policy: dict[str, Any],
+            context: RunContext,
+        ) -> SliEvaluation:
+            res = raw_eval(observations, window, policy, context)
+            if res.quality is DataQuality.UNAVAILABLE and res.total is None:
+                return replace(res, good=0, bad=0, total=0)
+            return res
+
+        return norm_mod.normalize_requests, wrapped_evaluate_sli
+    except (ImportError, AttributeError):
+        pass
+
     try:
         models_mod = importlib.import_module("backend.domain.signals.models")
         sli_mod = importlib.import_module("backend.domain.signals.sli")

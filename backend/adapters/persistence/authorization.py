@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from threading import RLock
@@ -11,11 +12,6 @@ from uuid import uuid4
 from psycopg.types.json import Jsonb
 
 from backend.adapters.persistence._postgres import _connect
-from backend.adapters.telemetry.runtime import (
-    current_correlation_id,
-    current_trace_id,
-    current_traceparent,
-)
 from backend.contracts import (
     Actor,
     ActorRole,
@@ -95,6 +91,23 @@ class OutboxAdmission:
     traceparent: str | None = None
 
 
+_correlation_id_fn: Callable[[], str | None] = lambda: None
+_trace_id_fn: Callable[[], str | None] = lambda: None
+_traceparent_fn: Callable[[], str | None] = lambda: None
+
+
+def configure_trace_hooks(
+    correlation_id_fn: Callable[[], str | None],
+    trace_id_fn: Callable[[], str | None],
+    traceparent_fn: Callable[[], str | None],
+) -> None:
+    """Wire application/telemetry trace getters without cross-adapter imports."""
+    global _correlation_id_fn, _trace_id_fn, _traceparent_fn
+    _correlation_id_fn = correlation_id_fn
+    _trace_id_fn = trace_id_fn
+    _traceparent_fn = traceparent_fn
+
+
 def _event(stream_id: str, version: int, run_id: str, actor: Actor,
            kind: EventType, payload: dict[str, Any]) -> EventEnvelope:
     now = datetime.now(UTC).isoformat()
@@ -102,8 +115,8 @@ def _event(stream_id: str, version: int, run_id: str, actor: Actor,
         event_id=f"evt-{uuid4()}", stream_id=stream_id, stream_version=version,
         event_type=kind, schema_version=1, occurred_at=now, recorded_at=now,
         actor=actor, entity_id=stream_id,
-        correlation_id=current_correlation_id() or f"cmd-{uuid4()}",
-        run_id=run_id, payload={**payload, "trace_id": current_trace_id()},
+        correlation_id=_correlation_id_fn() or f"cmd-{uuid4()}",
+        run_id=run_id, payload={**payload, "trace_id": _trace_id_fn()},
     )
 
 
@@ -535,8 +548,8 @@ class PostgresAuthorization:
                     "actor_subject": actor.subject,
                     "actor_role": actor.role.value,
                     "kill_version": kill_version,
-                    "correlation_id": current_correlation_id(),
-                    "traceparent": current_traceparent(),
+                    "correlation_id": _correlation_id_fn(),
+                    "traceparent": _traceparent_fn(),
                 }
                 cur.execute(
                     "INSERT INTO platform_audit.outbox "
@@ -807,12 +820,29 @@ class PostgresAuthorization:
             )
             active, stale, total = (int(v) for v in cur.fetchone())
             cur.execute(
+                "SELECT worker_id FROM platform_audit.worker_heartbeats "
+                "WHERE status = 'running' "
+                "AND last_heartbeat_at <= now() - make_interval(secs => %s) "
+                "ORDER BY last_heartbeat_at ASC",
+                (stale_after_seconds,),
+            )
+            stale_worker_ids = [str(row[0]) for row in cur.fetchall()]
+            cur.execute(
                 "SELECT "
                 "count(*) FILTER (WHERE status = 'pending'), "
                 "count(*) FILTER (WHERE status = 'leased') "
                 "FROM platform_audit.outbox",
             )
             pending, leased = (int(v) for v in cur.fetchone())
+            cur.execute(
+                "SELECT id, EXTRACT(EPOCH FROM (now() - created_at)) "
+                "FROM platform_audit.outbox "
+                "WHERE status IN ('pending', 'leased') "
+                "ORDER BY created_at ASC LIMIT 1",
+            )
+            oldest_row = cur.fetchone()
+            oldest_outbox_id = str(oldest_row[0]) if oldest_row else None
+            oldest_outbox_age = max(0.0, float(oldest_row[1])) if oldest_row else None
             cur.execute(
                 "SELECT "
                 "count(*) FILTER (WHERE status = 'failed'), "
@@ -826,8 +856,11 @@ class PostgresAuthorization:
             "workers_active": active,
             "workers_stale": stale,
             "workers_total": total,
+            "stale_worker_ids": stale_worker_ids,
             "outbox_pending": pending,
             "outbox_leased": leased,
+            "oldest_outbox_id": oldest_outbox_id,
+            "oldest_outbox_age_seconds": oldest_outbox_age,
             "outbox_failed": failed,
             "outbox_ambiguous": ambiguous,
         }
@@ -1258,8 +1291,11 @@ class MemoryAuthorization:
             "workers_active": 0,
             "workers_stale": 0,
             "workers_total": 0,
+            "stale_worker_ids": [],
             "outbox_pending": 0,
             "outbox_leased": 0,
+            "oldest_outbox_id": None,
+            "oldest_outbox_age_seconds": None,
             "outbox_failed": 0,
             "outbox_ambiguous": 0,
         }

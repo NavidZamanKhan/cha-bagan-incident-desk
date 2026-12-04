@@ -20,7 +20,11 @@ from typing import Any
 from uuid import uuid4
 
 from backend.adapters.persistence._postgres import PostgresAuditStore, _install_schema
-from backend.adapters.persistence.authorization import OutboxAdmission, PostgresAuthorization
+from backend.adapters.persistence.authorization import (
+    OutboxAdmission,
+    PostgresAuthorization,
+    configure_trace_hooks,
+)
 from backend.adapters.persistence.saga import PostgresSagaStore
 from backend.adapters.remediation.simulated import (
     AUTHORITATIVE_NOT_FOUND,
@@ -28,7 +32,14 @@ from backend.adapters.remediation.simulated import (
     PersistentSimulatedRemediation,
     PreEffectTransientError,
 )
-from backend.adapters.telemetry.runtime import configure_telemetry, observed, telemetry
+from backend.adapters.telemetry.runtime import (
+    configure_telemetry,
+    current_correlation_id,
+    current_trace_id,
+    current_traceparent,
+    observed,
+    telemetry,
+)
 from backend.application.intake import project_incident
 from backend.contracts import (
     Actor,
@@ -84,6 +95,7 @@ class OutboxWorker:
         if not getattr(provider, "simulated", False):
             raise ValueError("Real remediation providers remain disabled in Step 9")
         configure_telemetry()
+        configure_trace_hooks(current_correlation_id, current_trace_id, current_traceparent)
         self.store = store
         self.ledger = ledger
         self.provider = provider

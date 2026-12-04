@@ -96,8 +96,11 @@ CREATE TABLE IF NOT EXISTS platform_audit.outbox (
     attempts integer NOT NULL DEFAULT 0 CHECK (attempts >= 0),
     next_at timestamptz,
     worker_id text,
+    created_at timestamptz NOT NULL DEFAULT now(),
     UNIQUE (destination, delivery_key)
 );
+ALTER TABLE platform_audit.outbox
+    ADD COLUMN IF NOT EXISTS created_at timestamptz NOT NULL DEFAULT now();
 
 -- Step 8 safety state. The singleton row serializes kill changes and admissions.
 CREATE TABLE IF NOT EXISTS platform_audit.safety_control (
@@ -247,3 +250,67 @@ CREATE TABLE IF NOT EXISTS platform_audit.incident_closures (
 );
 CREATE INDEX IF NOT EXISTS incident_closures_incident_idx
     ON platform_audit.incident_closures (incident_id, stream_version);
+
+-- Step 14 platform alerts, persistent notification deliveries, and dead-man heartbeats.
+CREATE TABLE IF NOT EXISTS platform_audit.platform_alerts (
+    alert_id text PRIMARY KEY,
+    rule_code text NOT NULL,
+    entity_key text NOT NULL,
+    incident_id text,
+    run_id text,
+    severity text NOT NULL,
+    status text NOT NULL CHECK (status IN ('firing', 'cleared')),
+    title text NOT NULL,
+    condition_summary text NOT NULL,
+    window_seconds integer NOT NULL CHECK (window_seconds >= 0),
+    recovery_condition text NOT NULL,
+    fired_at timestamptz NOT NULL DEFAULT now(),
+    last_observed_at timestamptz NOT NULL DEFAULT now(),
+    cleared_at timestamptz,
+    clear_reason text,
+    evidence_refs jsonb NOT NULL DEFAULT '[]'::jsonb,
+    details jsonb NOT NULL DEFAULT '{}'::jsonb
+);
+CREATE UNIQUE INDEX IF NOT EXISTS platform_alerts_active_unique_idx
+    ON platform_audit.platform_alerts (rule_code, entity_key)
+    WHERE status = 'firing';
+CREATE INDEX IF NOT EXISTS platform_alerts_status_fired_idx
+    ON platform_audit.platform_alerts (status, fired_at DESC);
+
+CREATE TABLE IF NOT EXISTS platform_audit.notification_deliveries (
+    delivery_key text PRIMARY KEY,
+    notice_id text NOT NULL,
+    alert_id text REFERENCES platform_audit.platform_alerts(alert_id) ON DELETE SET NULL,
+    transition text NOT NULL CHECK (transition IN ('firing', 'cleared')),
+    incident_id text,
+    run_id text,
+    severity text NOT NULL,
+    title text NOT NULL,
+    body text NOT NULL,
+    evidence_refs jsonb NOT NULL DEFAULT '[]'::jsonb,
+    status text NOT NULL CHECK (
+        status IN ('pending', 'retry_scheduled', 'applied', 'failed')
+    ),
+    attempts integer NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+    max_attempts integer NOT NULL DEFAULT 3 CHECK (max_attempts > 0),
+    next_attempt_at timestamptz NOT NULL DEFAULT now(),
+    delivered_at timestamptz,
+    last_error text,
+    receipt_detail text,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS notification_deliveries_due_idx
+    ON platform_audit.notification_deliveries (next_attempt_at)
+    WHERE status IN ('pending', 'retry_scheduled');
+
+CREATE TABLE IF NOT EXISTS platform_audit.deadman_heartbeats (
+    monitor_id text PRIMARY KEY,
+    last_checked_at timestamptz NOT NULL DEFAULT now(),
+    api_ok boolean NOT NULL,
+    store_ok boolean NOT NULL,
+    workers_ok boolean NOT NULL,
+    collector_ok boolean,
+    status text NOT NULL CHECK (status IN ('healthy', 'degraded', 'critical')),
+    detail jsonb NOT NULL DEFAULT '{}'::jsonb
+);

@@ -87,6 +87,7 @@ class PipelineOrchestrator:
         self.components = components
         self.wall_clock = SystemClock()
         self._event_time: str | None = None
+        self.last_sli: SliEvaluation | None = None
 
     def _record(
         self, incident_id: str, run: Run, stage: str, event_type: EventType,
@@ -204,6 +205,8 @@ class PipelineOrchestrator:
         simulated_output = (
             self.components.mode == "simulated" or sli.quality is not DataQuality.MEASURED
         )
+        if not simulated_output:
+            self.last_sli = sli
         self._record(incident_id, run, "observe", EventType.INDICATOR_COMPUTED,
                      "simulated" if simulated_output else "complete",
                      source="simulated" if simulated_output else "integrated",
