@@ -26,6 +26,7 @@ from backend.contracts import (
     Reasoning,
     canonical_payload_digest,
 )
+from backend.intelligence.agent.autonomy import AutonomyController
 from backend.intelligence.agent.config import AgentConfig
 from backend.intelligence.agent.guardrails import (
     AgentGuardrails,
@@ -39,6 +40,7 @@ from backend.intelligence.agent.models import (
     AgentStopReason,
     BudgetUsage,
     ToolCategory,
+    WriteExecutionPolicy,
 )
 from backend.intelligence.agent.ports import ToolRuntimeContext
 from backend.intelligence.agent.tools import DEFAULT_TOOL_SPECS, ToolExecutionResult, ToolRegistry
@@ -46,17 +48,50 @@ from backend.intelligence.agent.trajectory import build_trajectory_step
 
 _RUNTIME_STEP_SCHEMA = "runtime_step_result.v1"
 
-_REFUSAL_ERROR_CODES: frozenset[str] = frozenset(
+_TERMINAL_STOP_BY_ERROR: dict[str, AgentStopReason] = {
+    "KILL_SWITCH_ACTIVE": AgentStopReason.KILL_SWITCH_ACTIVE,
+    "KILL_VERSION_CHANGED": AgentStopReason.KILL_SWITCH_ACTIVE,
+    "OPERATOR_TAKEN_OVER": AgentStopReason.AUTONOMY_RESTRICTED,
+    "AUTONOMY_RESTRICTED": AgentStopReason.AUTONOMY_RESTRICTED,
+    "APPROVAL_REQUIRED": AgentStopReason.ESCALATION_REQUIRED,
+    "APPROVAL_TIMEOUT": AgentStopReason.ESCALATION_REQUIRED,
+    "APPROVAL_EXPIRED": AgentStopReason.ESCALATION_REQUIRED,
+    "APPROVAL_EXPIRY_MISSING": AgentStopReason.ESCALATION_REQUIRED,
+    "APPROVAL_INVALID_TIMESTAMP": AgentStopReason.ESCALATION_REQUIRED,
+    "APPROVAL_INVALIDATED": AgentStopReason.ESCALATION_REQUIRED,
+    "APPROVAL_ESCALATED": AgentStopReason.ESCALATION_REQUIRED,
+    "APPROVAL_REJECTED": AgentStopReason.GUARD_REFUSED,
+    "APPROVAL_REPLAYED": AgentStopReason.GUARD_REFUSED,
+    "APPROVAL_UNTRUSTED_SOURCE": AgentStopReason.GUARD_REFUSED,
+    "APPROVAL_UNTRUSTED_ACTOR": AgentStopReason.GUARD_REFUSED,
+    "APPROVAL_UNTRUSTED_ROLE": AgentStopReason.GUARD_REFUSED,
+    "APPROVAL_ACTION_MISMATCH": AgentStopReason.GUARD_REFUSED,
+    "APPROVAL_TARGET_MISMATCH": AgentStopReason.GUARD_REFUSED,
+    "APPROVAL_DIGEST_MISMATCH": AgentStopReason.GUARD_REFUSED,
+    "APPROVAL_PLAN_MISMATCH": AgentStopReason.GUARD_REFUSED,
+    "APPROVAL_REF_MISMATCH": AgentStopReason.GUARD_REFUSED,
+    "APPROVAL_FUTURE_DATED": AgentStopReason.GUARD_REFUSED,
+    "POLICY_VERSION_CHANGED": AgentStopReason.GUARD_REFUSED,
+    "SAFETY_SNAPSHOT_MISSING": AgentStopReason.GUARD_REFUSED,
+    "SAFETY_SNAPSHOT_MISMATCH": AgentStopReason.GUARD_REFUSED,
+    "SAFETY_SNAPSHOT_STALE": AgentStopReason.GUARD_REFUSED,
+    "SAFETY_SNAPSHOT_FUTURE_DATED": AgentStopReason.GUARD_REFUSED,
+    "SAFETY_SNAPSHOT_INVALID_TIMESTAMP": AgentStopReason.GUARD_REFUSED,
+    "GUARD_UNAVAILABLE": AgentStopReason.GUARD_REFUSED,
+    "GUARD_EVALUATION_ERROR": AgentStopReason.GUARD_REFUSED,
+    "GUARD_NOT_AUTHORITATIVE": AgentStopReason.GUARD_REFUSED,
+    "GUARD_REFUSED": AgentStopReason.GUARD_REFUSED,
+    "EMERGENCY_HOLD": AgentStopReason.GUARD_REFUSED,
+    "L3_REQUIRES_REVERSIBLE_IDEMPOTENT": AgentStopReason.GUARD_REFUSED,
+    "WRITE_DISABLED": AgentStopReason.GUARD_REFUSED,
+    "FORBIDDEN": AgentStopReason.GUARD_REFUSED,
+}
+
+_REFUSAL_ERROR_CODES: frozenset[str] = frozenset(_TERMINAL_STOP_BY_ERROR.keys()) | frozenset(
     {
-        "KILL_SWITCH_ACTIVE",
-        "AUTONOMY_RESTRICTED",
         "AUTONOMY_ESCALATION",
-        "GUARD_REFUSED",
-        "L3_REQUIRES_REVERSIBLE_IDEMPOTENT",
         "TOOL_NOT_ALLOWED",
         "OUT_OF_POLICY_ACTION",
-        "APPROVAL_REQUIRED",
-        "FORBIDDEN",
     }
 )
 
@@ -169,25 +204,60 @@ class AgentLoop:
         clock: Clock,
         *,
         guardrails: AgentGuardrails | None = None,
+        autonomy_controller: AutonomyController | None = None,
+        write_policy: WriteExecutionPolicy | None = None,
     ) -> None:
+        resolved_policy = write_policy or tool_registry.write_policy
+        if resolved_policy != tool_registry.write_policy:
+            raise ValueError("AgentLoop write_policy conflicts with ToolRegistry.write_policy.")
+
+        resolved_autonomy = autonomy_controller or tool_registry.autonomy_controller
+        if resolved_autonomy.write_policy != resolved_policy:
+            raise ValueError(
+                "AgentLoop write_policy conflicts with AutonomyController.write_policy."
+            )
+
+        resolved_guardrails = guardrails or AgentGuardrails(config, write_policy=resolved_policy)
+        if resolved_guardrails.write_policy != resolved_policy:
+            raise ValueError("AgentLoop write_policy conflicts with AgentGuardrails.write_policy.")
+
         self._config = config
         self._reasoning = reasoning
         self._registry = tool_registry
         self._clock = clock
-        self._guardrails = guardrails or AgentGuardrails(config)
+        self._write_policy = resolved_policy
+        self._autonomy = resolved_autonomy
+        self._guardrails = resolved_guardrails
+
+    @property
+    def write_policy(self) -> WriteExecutionPolicy:
+        """Return the single consistent write-enablement policy across loop, guardrails, and registry."""
+        return self._write_policy
 
     def _allowed_tools_for_runtime(self, runtime: ToolRuntimeContext) -> tuple[str, ...]:
-        """Expose only non-write allowlisted tools (executable remediation stays disabled until A7)."""
-        killed = runtime.kill_switch_active or self._config.autonomy.kill_switch
-        effective = AutonomyLevel.L0 if killed else runtime.autonomy_level
+        """Expose only tools permitted by effective autonomy and WriteExecutionPolicy."""
         names: list[str] = []
         for tool_name in self._registry.allowed_tool_names():
             cat = self._config.tools.category_of(tool_name)
+            if cat is None:
+                continue
+            effective, kill_active, taken_over = self._autonomy.effective_autonomy(
+                tool_name, cat, runtime
+            )
+            if cat == ToolCategory.READ:
+                names.append(tool_name)
+                continue
+            if kill_active or taken_over or effective == AutonomyLevel.L0:
+                continue
+            if cat == ToolCategory.PROPOSE:
+                names.append(tool_name)
+                continue
             if cat == ToolCategory.WRITE:
-                continue
-            if effective == AutonomyLevel.L0 and cat != ToolCategory.READ:
-                continue
-            names.append(tool_name)
+                if self._write_policy.allow_write_dispatch and effective in (
+                    AutonomyLevel.L2,
+                    AutonomyLevel.L3,
+                ):
+                    names.append(tool_name)
         return tuple(names)
 
     def _check_budget(
@@ -486,7 +556,14 @@ class AgentLoop:
                 )
 
             current_runtime = refreshed_runtime
-            is_killed = current_runtime.kill_switch_active or self._config.autonomy.kill_switch
+            is_killed = bool(
+                current_runtime.kill_switch_active
+                or self._config.autonomy.kill_switch
+                or (
+                    current_runtime.safety_snapshot is not None
+                    and current_runtime.safety_snapshot.kill_switch_enabled
+                )
+            )
             if is_killed and tool_cat != ToolCategory.READ:
                 msg = "Kill switch active; non-read tool dispatch blocked."
                 gt = merge_guard_traces(
@@ -641,6 +718,11 @@ class AgentLoop:
             step_guard_trace = merge_guard_traces(
                 input_trace, rechecked.guard_trace, exec_res.guard_trace
             )
+            terminal_stop = (
+                _TERMINAL_STOP_BY_ERROR.get(exec_res.error_code or "")
+                if not exec_res.ok
+                else None
+            )
             step = build_trajectory_step(
                 run_id=obs.run_id,
                 incident_id=obs.incident_id,
@@ -655,7 +737,7 @@ class AgentLoop:
                 duration_ms=(end_mono - step_start_mono) * 1000.0,
                 input_tokens=in_tok,
                 output_tokens=out_tok,
-                stop_reason=None,
+                stop_reason=terminal_stop.value if terminal_stop is not None else None,
             )
             new_usage = state.usage.with_step(
                 tool_calls_delta=1,
@@ -663,6 +745,22 @@ class AgentLoop:
                 wall_clock_seconds=elapsed_end,
                 plan_digest=plan_digest,
             )
+            if terminal_stop is not None:
+                return AgentRunState(
+                    context=state.context,
+                    incident_id=state.incident_id,
+                    autonomy_level=(
+                        AutonomyLevel.L0
+                        if terminal_stop == AgentStopReason.KILL_SWITCH_ACTIVE
+                        else current_runtime.autonomy_level
+                    ),
+                    kill_switch_active=(
+                        True if terminal_stop == AgentStopReason.KILL_SWITCH_ACTIVE else is_killed
+                    ),
+                    usage=new_usage,
+                    trajectory=state.trajectory + (step,),
+                    stop_reason=terminal_stop,
+                )
             state = AgentRunState(
                 context=state.context,
                 incident_id=state.incident_id,

@@ -1,5 +1,14 @@
 """backend.intelligence.agent package (pure stdlib + backend.contracts only)."""
 
+from backend.intelligence.agent.autonomy import (
+    AutonomyController,
+    AutonomyDecision,
+    DEFAULT_MAX_CLOCK_SKEW_SECONDS,
+    DEFAULT_MAX_SNAPSHOT_AGE_SECONDS,
+    DEFAULT_TRUSTED_APPROVAL_SOURCES,
+    HUMAN_APPROVER_ROLES,
+    compute_write_action_digest,
+)
 from backend.intelligence.agent.config import (
     AgentConfig,
     AgentConfigError,
@@ -36,8 +45,10 @@ from backend.intelligence.agent.loop import (
 from backend.intelligence.agent.models import (
     AgentRunState,
     AgentStopReason,
+    ApprovalCheckpoint,
     BudgetUsage,
     ToolCategory,
+    WriteExecutionPolicy,
 )
 from backend.intelligence.agent.ports import (
     AgentDependencies,
@@ -70,11 +81,18 @@ __all__ = [
     "AgentLoop",
     "AgentRunState",
     "AgentStopReason",
+    "ApprovalCheckpoint",
     "ApprovalPolicy",
+    "AutonomyController",
+    "AutonomyDecision",
     "AutonomyPolicy",
     "BudgetUsage",
+    "DEFAULT_MAX_CLOCK_SKEW_SECONDS",
+    "DEFAULT_MAX_SNAPSHOT_AGE_SECONDS",
     "DEFAULT_TOOL_SPECS",
+    "DEFAULT_TRUSTED_APPROVAL_SOURCES",
     "GuardedReplyResult",
+    "HUMAN_APPROVER_ROLES",
     "InjectionFinding",
     "InputGuardResult",
     "LlmSettings",
@@ -92,7 +110,9 @@ __all__ = [
     "UNTRUSTED_DATA_CLOSE",
     "UNTRUSTED_DATA_OPEN",
     "VALID_REASONING_ADAPTERS",
+    "WriteExecutionPolicy",
     "build_trajectory_step",
+    "compute_write_action_digest",
     "default_fail_closed_config",
     "detect_prompt_injection",
     "load_agent_config",

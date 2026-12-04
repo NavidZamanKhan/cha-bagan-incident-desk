@@ -8,12 +8,14 @@ import yaml
 from backend.contracts import (
     Actor,
     ActorRole,
+    ApprovalDecisionKind,
     AutonomyLevel,
     CommandRequest,
     Gap,
     GuardEntry,
     GuardOutcome,
     GuardTrace,
+    HumanDecision,
     InMemoryChangeEvent,
     InMemoryIncidentCommand,
     InMemoryLogQuery,
@@ -33,9 +35,12 @@ from backend.contracts import (
 from backend.intelligence.agent import (
     AgentDependencies,
     AgentDependencyError,
+    ApprovalCheckpoint,
     ToolCategory,
     ToolRegistry,
     ToolRuntimeContext,
+    WriteExecutionPolicy,
+    compute_write_action_digest,
     load_agent_config,
 )
 
@@ -105,7 +110,10 @@ def _deps(
     deps = AgentDependencies(
         queries=queries,
         incident_command=spy,
-        clock=SimulationClock(),
+        clock=SimulationClock(
+            physical_start="2026-12-04T06:00:00Z",
+            event_start="2026-12-02T20:05:00Z",
+        ),
         evaluate_guards=evaluate_guards,
     )
     return deps, spy
@@ -365,23 +373,79 @@ def test_l2_routes_write_to_backend_and_surfaces_approval_refusal() -> None:
     raw["autonomy"]["per_action"]["open_revert_pr"] = "L2"
     cfg = load_agent_config(raw)
 
-    spy_refuse = SpyIncidentCommand(refuse_with="APPROVAL_REQUIRED")
-    deps_refuse, _ = _deps(spy_refuse)
-    registry_refuse = ToolRegistry(cfg, deps_refuse)
+    write_policy = WriteExecutionPolicy(allow_write_dispatch=True)
+    action_args = {"revision": "a41f9c2"}
+    digest = compute_write_action_digest(
+        "open_revert_pr", "DestinationRule/ledger-service", action_args
+    )
+    snapshot = SafetySnapshot(
+        incident_id="inc-1",
+        incident_version=4,
+        target="DestinationRule/ledger-service",
+        target_revision="a41f9c2",
+        controller_state="healthy",
+        actor=Actor(subject="agent-local", role=ActorRole.AGENT),
+        autonomy_level=AutonomyLevel.L2,
+        kill_switch_enabled=False,
+        kill_version=1,
+        policy_version="policy-v1",
+        evaluated_at="2026-12-04T05:59:45Z",
+    )
+    checkpoint = ApprovalCheckpoint(
+        plan_version=1,
+        action_digest=digest,
+        operation="open_revert_pr",
+        target="DestinationRule/ledger-service",
+        policy_version="policy-v1",
+        kill_version=1,
+        trusted_backend_source="backend:authorization",
+        decision=HumanDecision(
+            person="sre-alice",
+            role=ActorRole.SRE_ON_CALL.value,
+            at="2026-12-04T05:58:00Z",
+            rationale="Approved revert PR",
+            plan_version=1,
+            action_digest=digest,
+            decision=ApprovalDecisionKind.APPROVE,
+            expires_at="2026-12-04T06:08:00Z",
+        ),
+    )
+
+    def pass_guard(action: Any, snap: Any, pol: Any) -> GuardTrace:
+        return GuardTrace(
+            guards=(
+                GuardEntry(
+                    guard_id="human_recency",
+                    outcome=GuardOutcome.PASS,
+                    reason_code="OK",
+                    message="Passed",
+                ),
+            ),
+            effective_decision=GuardOutcome.PASS,
+        )
+
     runtime = ToolRuntimeContext(
         run_context=_run_context(),
         incident_id="inc-1",
         autonomy_level=AutonomyLevel.L2,
         kill_switch_active=False,
         expected_version=4,
+        safety_snapshot=snapshot,
+        policy_version="policy-v1",
+        kill_version=1,
+        approval_checkpoint=checkpoint,
     )
 
+    # Backend remains final authorization authority even after agent-side L2 prechecks pass
+    spy_refuse = SpyIncidentCommand(refuse_with="APPROVAL_REQUIRED")
+    deps_refuse, _ = _deps(spy_refuse, evaluate_guards=pass_guard)
+    registry_refuse = ToolRegistry(cfg, deps_refuse, write_policy=write_policy)
     res_refused = registry_refuse.execute(
         _proposal(
             "open_revert_pr",
             {
                 "target": "DestinationRule/ledger-service",
-                "args": {"revision": "a41f9c2"},
+                "args": action_args,
                 "dry_run": False,
                 "idempotency_key": "rev-1",
             },
@@ -393,13 +457,13 @@ def test_l2_routes_write_to_backend_and_surfaces_approval_refusal() -> None:
     assert len(spy_refuse.calls) == 1
     assert spy_refuse.calls[0][1].role == ActorRole.AGENT
 
-    deps_ok, spy_ok = _deps(SpyIncidentCommand())
-    res_ok = ToolRegistry(cfg, deps_ok).execute(
+    deps_ok, spy_ok = _deps(SpyIncidentCommand(), evaluate_guards=pass_guard)
+    res_ok = ToolRegistry(cfg, deps_ok, write_policy=write_policy).execute(
         _proposal(
             "open_revert_pr",
             {
                 "target": "DestinationRule/ledger-service",
-                "args": {"revision": "a41f9c2"},
+                "args": action_args,
                 "dry_run": False,
                 "idempotency_key": "rev-1",
             },
@@ -417,6 +481,7 @@ def test_l3_permits_only_reversible_idempotent_actions_passing_guards() -> None:
     raw["autonomy"]["per_action"]["open_revert_pr"] = "L3"
     raw["autonomy"]["per_action"]["apply_simulated_action"] = "L3"
     cfg = load_agent_config(raw)
+    write_policy = WriteExecutionPolicy(allow_write_dispatch=True)
 
     snapshot = SafetySnapshot(
         incident_id="inc-1",
@@ -429,7 +494,7 @@ def test_l3_permits_only_reversible_idempotent_actions_passing_guards() -> None:
         kill_switch_enabled=False,
         kill_version=1,
         policy_version="policy-v1",
-        evaluated_at="2026-12-02T20:05:00Z",
+        evaluated_at="2026-12-04T05:59:45Z",
     )
     runtime = ToolRuntimeContext(
         run_context=_run_context(),
@@ -438,6 +503,8 @@ def test_l3_permits_only_reversible_idempotent_actions_passing_guards() -> None:
         kill_switch_active=False,
         expected_version=3,
         safety_snapshot=snapshot,
+        policy_version="policy-v1",
+        kill_version=1,
     )
 
     def hold_guard(action: Any, snap: Any, pol: Any) -> GuardTrace:
@@ -468,7 +535,7 @@ def test_l3_permits_only_reversible_idempotent_actions_passing_guards() -> None:
 
     # Non-idempotent open_revert_pr is blocked at L3 without calling IncidentCommand
     deps_hold, spy_hold = _deps(evaluate_guards=hold_guard)
-    reg_hold = ToolRegistry(cfg, deps_hold)
+    reg_hold = ToolRegistry(cfg, deps_hold, write_policy=write_policy)
     res_non_idem = reg_hold.execute(
         _proposal(
             "open_revert_pr",
@@ -503,7 +570,7 @@ def test_l3_permits_only_reversible_idempotent_actions_passing_guards() -> None:
 
     # Idempotent apply_simulated_action succeeds when guard passes
     deps_pass, spy_pass = _deps(evaluate_guards=pass_guard)
-    res_pass = ToolRegistry(cfg, deps_pass).execute(
+    res_pass = ToolRegistry(cfg, deps_pass, write_policy=write_policy).execute(
         _proposal(
             "apply_simulated_action",
             {
