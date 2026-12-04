@@ -15,8 +15,6 @@ from backend.contracts import (
     CommandRequest,
     EventType,
     ReceiptStatus,
-    Verification,
-    VerificationDisposition,
 )
 
 
@@ -30,15 +28,26 @@ def _advance_to_verifying(ledger: PostgresAuthorization, incident_id: str, run_i
                        {"lifecycle": "VERIFYING"})
 
 
-def _samples_payload() -> list[dict]:
+def _samples_payload(bad_per_minute: int = 0) -> list[dict]:
     return [
-        {"id": "sli-1", "window_start": "2026-12-03T02:05:00Z", "window_end": "2026-12-03T02:06:00Z",
-         "good": 6000, "bad": 0, "total": 6000, "coverage": 1.0},
-        {"id": "sli-2", "window_start": "2026-12-03T02:06:00Z", "window_end": "2026-12-03T02:07:00Z",
-         "good": 6000, "bad": 0, "total": 6000, "coverage": 1.0},
-        {"id": "sli-3", "window_start": "2026-12-03T02:07:00Z", "window_end": "2026-12-03T02:10:00Z",
-         "good": 18000, "bad": 2, "total": 18002, "coverage": 0.99},
+        {
+            "window_start": f"2026-12-03T02:{minute:02d}:00Z",
+            "window_end": f"2026-12-03T02:{minute + 1:02d}:00Z",
+            "request_observations": [
+                {"timestamp": second, "route": "/v1/payments/charge",
+                 "service": "payments-api", "outcome": "error" if second < bad_per_minute
+                 else "success", "attempt_number": 1, "is_canary": False,
+                 "mesh_rejected": False}
+                for second in range(10)
+            ],
+        }
+        for minute in (5, 6, 7)
     ]
+
+
+def _sync_payload() -> dict:
+    return {"target": "ledger-service", "desired_sha": "sha-good",
+            "applied_sha": "sha-good", "synced": True}
 
 
 def _cleanup_incident(incident_id: str | None) -> None:
@@ -60,24 +69,9 @@ def test_scenario_m_blocks_closure_and_permits_escalation_and_resume():
     lead = Actor("sre-lead-m", ActorRole.SRE_LEAD)
     ledger = PostgresAuthorization()
 
-    def scenario_m_verifier(receipt, _sync, sli, _pol) -> Verification:
-        return Verification(
-            id=f"ver-m-{uuid4().hex[:8]}",
-            action_ref=receipt.effect_key,
-            cause_removed=True,
-            symptom_resolved=False,
-            hold_start="2026-12-03T02:05:00Z",
-            hold_end="2026-12-03T02:10:00Z",
-            coverage=1.0,
-            sli_refs=tuple(s.id for s in sli),
-            disposition=VerificationDisposition.FAIL,
-            remaining_gap="CAUSE_REMOVED_SYMPTOMS_PERSIST",
-        )
-
     client = TestClient(create_app(
         actor_provider=lambda _r: lead,
         trusted_subjects=frozenset({lead.subject}),
-        verify_recovery=scenario_m_verifier,
     ))
     key = f"scen-m-{uuid4()}"
     incident_id = None
@@ -91,19 +85,20 @@ def test_scenario_m_blocks_closure_and_permits_escalation_and_resume():
         ver_resp = client.post(
             f"/api/v1/incidents/{incident_id}/verification",
             json={"action_ref": "eff-m-1", "target": "payments-api",
-                  "post_effect_sli": _samples_payload()},
+                  "sync_observation": _sync_payload(),
+                  "post_effect_sli": _samples_payload(bad_per_minute=1)},
             headers={"Idempotency-Key": f"{key}-ver"},
         )
         assert ver_resp.status_code == 200
         v_body = ver_resp.json()
         assert v_body["cause_removed"] is True
         assert v_body["symptom_resolved"] is False
-        assert v_body["disposition"] == "fail"
-        assert v_body["remaining_gap"] == "CAUSE_REMOVED_SYMPTOMS_PERSIST"
+        assert v_body["disposition"] == "hold"
+        assert v_body["remaining_gap"] == "CAUSE_REMOVED_SYMPTOM_PERSISTS"
 
-        # IncidentView projects Scenario M verification failure.
+        # IncidentView projects Scenario M's authoritative hold.
         view = client.get(f"/api/v1/incidents/{incident_id}").json()
-        assert view["verification"]["disposition"] == "fail"
+        assert view["verification"]["disposition"] == "hold"
 
         # Premature closure MUST be refused with VERIFICATION_REQUIRED!
         refused = client.post(
@@ -148,23 +143,9 @@ def test_human_closure_idempotency_agent_block_and_reopen_preserves_history():
     lead = Actor("sre-lead-close", ActorRole.SRE_LEAD)
     ledger = PostgresAuthorization()
 
-    def passing_verifier(receipt, _sync, sli, _pol) -> Verification:
-        return Verification(
-            id=f"ver-pass-{uuid4().hex[:8]}",
-            action_ref=receipt.effect_key,
-            cause_removed=True,
-            symptom_resolved=True,
-            hold_start="2026-12-03T02:05:00Z",
-            hold_end="2026-12-03T02:10:00Z",
-            coverage=0.99,
-            sli_refs=tuple(s.id for s in sli),
-            disposition=VerificationDisposition.PASS,
-        )
-
     authed_app = create_app(
         actor_provider=lambda _r: lead,
         trusted_subjects=frozenset({lead.subject, "agent-local"}),
-        verify_recovery=passing_verifier,
     )
     client = TestClient(authed_app)
     key = f"close-reopen-{uuid4()}"
@@ -190,10 +171,7 @@ def test_human_closure_idempotency_agent_block_and_reopen_preserves_history():
             json={
                 "action_ref": "eff-pass-1",
                 "target": "ledger-service",
-                "sync_observation": {
-                    "target": "ledger-service", "desired_sha": "sha-good",
-                    "applied_sha": "sha-good", "synced": True,
-                },
+                "sync_observation": _sync_payload(),
                 "post_effect_sli": _samples_payload(),
                 "require_sync": True,
             },
@@ -265,6 +243,7 @@ def test_human_closure_idempotency_agent_block_and_reopen_preserves_history():
         ver2 = client.post(
             f"/api/v1/incidents/{incident_id}/verification",
             json={"action_ref": "eff-pass-2", "target": "ledger-service",
+                  "sync_observation": _sync_payload(),
                   "post_effect_sli": _samples_payload()},
             headers={"Idempotency-Key": f"{key}-ver-2"},
         ).json()

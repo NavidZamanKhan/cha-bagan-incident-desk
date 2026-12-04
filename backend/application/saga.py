@@ -15,7 +15,7 @@ Strict invariants:
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from typing import Any
 
@@ -32,6 +32,11 @@ from backend.adapters.remediation.simulated import (
     PreEffectTransientError,
 )
 from backend.adapters.telemetry.runtime import current_correlation_id, observed
+from backend.application.verification import (
+    HoldPolicy,
+    discover_verify_recovery_fn,
+    enforce_sample_hold,
+)
 from backend.contracts import (
     Actor,
     CommandRequest,
@@ -133,7 +138,7 @@ class RemediationSagaCoordinator:
         self.provider = provider
         self.kill_state_provider = kill_state_provider
         self.evaluate_guards = evaluate_guards
-        self.verify_recovery = verify_recovery
+        self.verify_recovery = verify_recovery if verify_recovery is not None else discover_verify_recovery_fn()
         self.authoritative_guard = authoritative_guard
         self.execution_mode = execution_mode
 
@@ -586,7 +591,19 @@ class RemediationSagaCoordinator:
             )
             return SagaRunResult(self.store.load_saga(saga_id), self.store.list_steps(saga_id), not ok)
 
-        verification = self.verify_recovery(receipt, sync_obs, post_effect_sli, policy)
+        verify_policy = {
+            **policy,
+            "min_hold_intervals": max(3, int(policy.get("min_hold_intervals", 3))),
+        }
+        verification = self.verify_recovery(receipt, sync_obs, post_effect_sli, verify_policy)
+        disposition, gap = enforce_sample_hold(
+            verification, post_effect_sli,
+            HoldPolicy(
+                min_intervals=verify_policy["min_hold_intervals"],
+                min_hold_seconds=max(180, int(policy.get("min_hold_seconds", 180))),
+            ),
+        )
+        verification = replace(verification, disposition=disposition, remaining_gap=gap)
         if verification.disposition is VerificationDisposition.PASS:
             final_status = "completed"
             ev_type = EventType.RECOVERY_VERIFIED

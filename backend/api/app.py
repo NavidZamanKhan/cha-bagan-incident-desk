@@ -7,7 +7,8 @@ import json
 import os
 from collections.abc import Callable, Mapping
 from contextlib import asynccontextmanager
-from datetime import UTC, datetime
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from time import perf_counter
 from typing import Annotated, Literal
@@ -89,8 +90,6 @@ from backend.contracts import (
     RunReading,
     RunStatus,
     Scope,
-    SliEvaluation,
-    SliMethod,
     StaleVersionError,
     SyncObservation,
     TimeWindow,
@@ -150,14 +149,9 @@ class TransitionRequest(BaseModel):
 
 class SliSampleInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    id: str
     window_start: str
     window_end: str
-    good: int | None = None
-    bad: int | None = None
-    total: int | None = None
-    objective: float = 0.999
-    coverage: float | None = 1.0
+    request_observations: list[dict]
 
 
 class SyncInput(BaseModel):
@@ -688,7 +682,7 @@ def create_app(
         expected = if_match if if_match is not None else events[-1].stream_version
         key = idempotency_key or f"verify-{uuid4()}"
         receipt = EffectReceipt(
-            command_id=f"ver-cmd-{incident_id}",
+            command_id=f"ver-cmd-{incident_id}-{canonical_payload_digest(key)[:12]}",
             status=ReceiptStatus.APPLIED,
             effect_key=body.action_ref,
             target=body.target,
@@ -705,23 +699,32 @@ def create_app(
             )
             if body.sync_observation is not None else None
         )
-        samples = tuple(
-            SliEvaluation(
-                id=item.id,
-                scope=Scope(environment="post-effect", service=body.target),
-                objective=item.objective,
-                method=SliMethod.OCCURRENCES,
-                window=TimeWindow(item.window_start, item.window_end),
-                good=item.good,
-                bad=item.bad,
-                total=item.total,
-                unit="requests",
-                coverage=item.coverage,
-                quality=DataQuality.MEASURED if item.total else DataQuality.UNAVAILABLE,
-                config_version="contract-v0.1",
+        samples = []
+        if signals_sli is not None:
+            run = run_from_event(events[0])
+            context = RunContext(
+                run.id, Scope(environment="post-effect", service=events[0].payload.get("service")),
+                datetime.now(UTC).isoformat(), run.config_version, run.adapter_profile, run.id,
             )
-            for item in body.post_effect_sli
-        )
+            for index, item in enumerate(body.post_effect_sli, start=1):
+                window = TimeWindow(item.window_start, item.window_end)
+                try:
+                    start = datetime.fromisoformat(window.start)
+                    end = datetime.fromisoformat(window.end)
+                    if (start.tzinfo is None or end.tzinfo is None
+                            or end - start != timedelta(minutes=1)):
+                        raise ValueError("Post-effect window must be one timezone-aware minute")
+                    observations, gaps = signals_sli[0](
+                        tuple(item.request_observations), window, context,
+                    )
+                    if any(not 0 <= observation.offset_s < 60 for observation in observations):
+                        raise ValueError("Observation falls outside post-effect window")
+                except (KeyError, TypeError, ValueError) as exc:
+                    raise HTTPException(422, f"Invalid post-effect observations: {exc}") from exc
+                if gaps:
+                    continue
+                sample = signals_sli[1](observations, window, slo_policy, context)
+                samples.append(replace(sample, id=f"{sample.id}-post-{index}"))
         base_policy = app.state.verification_service.default_hold_policy
         override_policy = HoldPolicy(
             min_intervals=(body.min_intervals if body.min_intervals is not None
@@ -740,7 +743,7 @@ def create_app(
             actor,
             receipt,
             sync_obs,
-            samples,
+            tuple(samples),
             expected_version=expected,
             idempotency_key=key,
             hold_policy=override_policy,
