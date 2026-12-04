@@ -11,6 +11,8 @@ from backend.contracts import (
     AutonomyLevel,
     CommandRequest,
     EvaluateGuardsFn,
+    GuardEntry,
+    GuardOutcome,
     GuardTrace,
     IncidentView,
     Outcome,
@@ -111,7 +113,25 @@ class PlatformIncidentCommand:
                 action = self.action_provider(command)
                 if snapshot is not None and action is not None:
                     guard = self.evaluate_guards(action, snapshot, {})
+                    if snapshot.controller_state is None:
+                        controller_hold = GuardEntry(
+                            "platform_controller_evidence", GuardOutcome.HOLD,
+                            "CONTROLLER_STATE_UNKNOWN",
+                            "Run-scoped controller evidence is missing or uncertain; holding.",
+                            snapshot.evidence_refs, "mesh_owner",
+                        )
+                        guard = GuardTrace(
+                            guard.guards + (controller_hold,),
+                            GuardOutcome.REFUSE if guard.effective_decision is GuardOutcome.REFUSE
+                            else GuardOutcome.HOLD,
+                        )
                     authoritative = not bool(getattr(guard, "simulated", False))
+                else:
+                    guard = GuardTrace((GuardEntry(
+                        "platform_safety_evidence", GuardOutcome.HOLD,
+                        "SAFETY_EVIDENCE_UNAVAILABLE",
+                        "Run-scoped safety evidence or typed action is missing or stale.",
+                    ),), GuardOutcome.HOLD)
             return self.ledger.reserve(
                 command, actor, expected_version, idempotency_key, guard,
                 authoritative, self.max_actions_per_hour, snapshot,

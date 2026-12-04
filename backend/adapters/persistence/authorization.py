@@ -447,7 +447,11 @@ class PostgresAuthorization:
                 level is AutonomyLevel.L3 and not l3_allowlisted
             ):
                 reason = "AUTONOMY_LEVEL"
-            elif not authoritative_guard or guard is None or guard.effective_decision is not GuardOutcome.PASS:
+            elif guard is not None and guard.effective_decision is GuardOutcome.HOLD:
+                reason = "SAFETY_HOLD"
+            elif guard is not None and guard.effective_decision is GuardOutcome.REFUSE:
+                reason = "SAFETY_REFUSED"
+            elif not authoritative_guard or guard is None:
                 reason = "SAFETY_GUARD_UNAVAILABLE"
             elif snapshot is None or snapshot.incident_version != row[0] or (
                 snapshot.kill_version != kill_version or
@@ -496,7 +500,9 @@ class PostgresAuthorization:
                         (incident_id, idempotency_key, digest, status, reason))
             if reason is not None:
                 self._audit_refusal(cur, incident_id, "reserve_action", actor,
-                                    idempotency_key, reason, "External remediation remains disabled")
+                                    idempotency_key, reason,
+                                    str([g.reason_code for g in guard.guards]) if guard
+                                    else "Guard unavailable")
             run_id = self._resolve_run_id(cur, incident_id, command.run_id)
             version, event_id = self._append_with_id(
                 cur, incident_id, run_id, actor,
@@ -504,6 +510,7 @@ class PostgresAuthorization:
                 {"reason": reason, "effect_reserved": not bool(reason),
                  "kill_version": kill_version,
                  "action_digest": digest, "effect_key": effect_key,
+                 "guard_trace": asdict(guard) if guard else None,
                  "execution_mode": "simulated", "external_execution": False},
             )
             if reason is None:
@@ -814,6 +821,28 @@ class PostgresAuthorization:
     def get_autonomy_level(self, incident_id: str) -> AutonomyLevel:
         with _connect() as conn, conn.cursor() as cur:
             return self._autonomy_level(cur, incident_id)
+
+    def safety_evidence(self, incident_id: str, action_digest: str,
+                        plan_version: int | None) -> tuple[tuple[str, ...], int]:
+        """Read current approval and action count; reserve rechecks both under locks."""
+        with _connect() as conn, conn.cursor() as cur:
+            cur.execute("SELECT actor_subject, plan_version, approved_incident_version "
+                        "FROM platform_audit.safety_decisions WHERE incident_id = %s "
+                        "AND action_digest = %s AND decision = 'approve' "
+                        "AND (expires_at IS NULL OR expires_at > now())",
+                        (incident_id, action_digest))
+            approval = cur.fetchone()
+            refs: tuple[str, ...] = ()
+            if approval and (plan_version is None or int(approval[1]) == plan_version):
+                cur.execute("SELECT count(*) FROM platform_audit.events "
+                            "WHERE stream_id = %s AND stream_version > %s "
+                            "AND body->>'event_type' = ANY(%s)",
+                            (incident_id, approval[2], _APPROVAL_INVALIDATING_EVENTS))
+                if cur.fetchone()[0] == 0:
+                    refs = (f"approval:{incident_id}:{action_digest}:{approval[0]}",)
+            cur.execute("SELECT count(*) FROM platform_audit.action_admissions "
+                        "WHERE status = 'reserved' AND admitted_at > now() - interval '1 hour'")
+            return refs, int(cur.fetchone()[0])
 
     def record_proposal(
         self, command: CommandRequest, actor: Actor,

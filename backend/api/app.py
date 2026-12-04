@@ -33,6 +33,7 @@ from backend.application.agent_bridge import (
 from backend.application.commands import PlatformIncidentCommand
 from backend.application.intake import ReplayIntake, project_incident, run_from_event
 from backend.application.pipeline import PipelineComponents, PipelineOrchestrator, pipeline_progress
+from backend.application.safety_context import build_safety_snapshot, planned_action_from_command
 from backend.application.sli_bridge import build_signals_sli_callables
 from backend.application.verification import HoldPolicy, RecoveryVerificationService
 from backend.contracts import (
@@ -70,6 +71,7 @@ from backend.contracts import (
     VerifyRecoveryFn,
     canonical_payload_digest,
 )
+from backend.domain.safety import evaluate_guards
 
 _ROOT = Path(__file__).resolve().parents[2] / "fixtures" / "corrected"
 _INDEX = _ROOT / "index.json"
@@ -234,10 +236,38 @@ def create_app(
         trusted_subjects | frozenset({"agent-local"}) if resolved_agent_runner is not None
         else trusted_subjects
     )
+    def snapshot_for_action(command: CommandRequest, actor: Actor):
+        events = audit_store.read(command.incident_id or "")
+        if not events:
+            return None
+        try:
+            run = run_from_event(events[0])
+            fixture, source_hash = _fixture(run.dataset_ref)
+            if source_hash != run.source_hash:
+                return None
+            approvals, recent = (
+                app.state.auth_ledger.safety_evidence(
+                    command.incident_id or "", canonical_payload_digest(command.payload),
+                    command.payload.get("plan_version"),
+                ) if backend == "postgres" else ((), 0)
+            )
+            return build_safety_snapshot(
+                command, actor, run, events, fixture,
+                app.state.auth_ledger.get_autonomy_level(command.incident_id or ""),
+                app.state.auth_ledger.get_kill_state(), approvals, recent,
+            )
+        except (KeyError, TypeError, ValueError, OSError, HTTPException):
+            return None
+
     app.state.command_service = PlatformIncidentCommand(
         audit_store,
         app.state.auth_ledger,
         effective_subjects,
+        evaluate_guards=evaluate_guards,
+        snapshot_provider=snapshot_for_action,
+        action_provider=planned_action_from_command,
+        authoritative_guard=True,
+        max_actions_per_hour=3,
     )
     app.state.agent_service = AgentInvestigationService(
         app.state.command_service,
