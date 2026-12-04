@@ -21,7 +21,7 @@ const AUTONOMY_LEVEL_OPTIONS: ReadonlyArray<{
   { level: "L3", description: "L3 — Policy-fenced bounded autonomous recovery" },
 ];
 
-function PlanGuardEntryRow({ entry }: { entry: GuardEntry }) {
+function PlanGuardEntryRow({ entry, onInspect }: { entry: GuardEntry; onInspect: (ref: string) => void }) {
   return (
     <li className="f6-guard-item">
       <div className="f6-guard-item-head">
@@ -41,9 +41,9 @@ function PlanGuardEntryRow({ entry }: { entry: GuardEntry }) {
           Evidence refs:{" "}
           {entry.evidence_refs.length > 0 ? (
             entry.evidence_refs.map((ref, idx) => (
-              <code key={`${ref}-${idx}`} className="f6-ref-chip mono">
+              <button key={`${ref}-${idx}`} type="button" className="f6-ref-chip mono f9-clickable-ref" onClick={() => onInspect(ref)}>
                 {ref}
-              </code>
+              </button>
             ))
           ) : (
             <span className="f6-muted-inline">None</span>
@@ -62,6 +62,7 @@ export function AutonomyControls({
   platformHealth,
   onStateChanged,
 }: AutonomyControlsProps) {
+  const incidentId = incident?.incident_id ?? null;
   const controllerRef = useRef<AutonomyControlController | null>(null);
   const onStateChangedRef = useRef(onStateChanged);
   onStateChangedRef.current = onStateChanged;
@@ -78,7 +79,7 @@ export function AutonomyControls({
   const [killConfirmed, setKillConfirmed] = useState(false);
 
   useEffect(() => {
-    const controller = new AutonomyControlController(client, mode, incident.incident_id, {
+    const controller = new AutonomyControlController(client, mode, incidentId, {
       onStateChanged: () => onStateChangedRef.current?.(),
     });
     controllerRef.current = controller;
@@ -95,14 +96,13 @@ export function AutonomyControls({
         controllerRef.current = null;
       }
     };
-  }, [client, mode, incident.incident_id]);
+  }, [client, mode, incidentId]);
 
   const availability = useMemo(
     () => getLiveControlAvailability(mode, platformHealth, killSwitch),
     [mode, platformHealth, killSwitch],
   );
 
-  const actionGuards = useMemo(() => extractIncidentActionGuards(incident), [incident]);
 
   const nextKillEnabled = killSwitch ? !killSwitch.kill_enabled : true;
   const trimmedRationale = killRationale.trim();
@@ -155,7 +155,7 @@ export function AutonomyControls({
 
   const handleApplyAutonomy = async () => {
     const controller = controllerRef.current;
-    if (!controller || controller.isDisposed() || !canSubmitAutonomy) {
+    if (!incident || !controller || controller.isDisposed() || !canSubmitAutonomy) {
       return;
     }
     const outcome = await controller.setControl(
@@ -173,6 +173,7 @@ export function AutonomyControls({
     if (
       !controller ||
       controller.isDisposed() ||
+      !incident ||
       !availability.incidentControl.enabled ||
       state.submittingAutonomy
     ) {
@@ -199,18 +200,15 @@ export function AutonomyControls({
       <div className="section-header-row">
         <div>
           <h3 id="f6-autonomy-heading" className="section-title">
-            Autonomy &amp; Guardrail Controls
+            {incident ? "Safety & autonomy controls" : "Global safety controls"}
           </h3>
           <p className="section-subtitle">
-            Backend-confirmed safety controls with optimistic-concurrency{" "}
-            <code className="mono">If-Match</code>, single-attempt{" "}
-            <code className="mono">Idempotency-Key</code>, and explicit operator confirmation.
+            Changes require operator confirmation and backend authorization.
           </p>
         </div>
-        <StatusBadge label={mode.toUpperCase()} tone={mode === "live" ? "info" : "neutral"} />
       </div>
 
-      <div className="f6-controls-grid">
+      <div className={incident ? "f6-controls-grid" : undefined}>
         {/* Global Kill Switch Card */}
         <article className={`f6-control-card f6-kill-card ${killCardToneClass}`}>
           <div className="f6-control-card-head">
@@ -353,7 +351,7 @@ export function AutonomyControls({
           ) : null}
         </article>
 
-        {/* Incident Autonomy Level Card */}
+        {incident ? (
         <article className="f6-control-card">
           <div className="f6-control-card-head">
             <div>
@@ -490,13 +488,21 @@ export function AutonomyControls({
             </div>
           ) : null}
         </article>
+        ) : null}
       </div>
 
-      {/* Read-Only Plan Action Guardrails Summary */}
-      <section className="f6-plan-guards-section" aria-labelledby="f6-plan-guards-heading">
+    </section>
+  );
+}
+
+export function PlanGuardrails({ incident, onInspect }: { incident: NonNullable<AutonomyControlsProps["incident"]>; onInspect: (ref: string) => void }) {
+  const actionGuards = extractIncidentActionGuards(incident);
+  if (actionGuards.length === 0) return null;
+  return (
+      <section className="panel f6-panel f6-plan-guards-section" aria-labelledby="f6-plan-guards-heading">
         <div className="f6-plan-guards-head">
           <h4 id="f6-plan-guards-heading" className="detail-section-title">
-            Recovery Plan Action Guardrails (Backend Read-Only)
+            Recovery plan safety checks
           </h4>
           <StatusBadge
             label={`${actionGuards.length} guarded action${actionGuards.length === 1 ? "" : "s"}`}
@@ -508,11 +514,6 @@ export function AutonomyControls({
           />
         </div>
 
-        {actionGuards.length === 0 ? (
-          <p className="f6-muted-note">
-            No recovery plan action guards attached to <code className="mono">{incident.incident_id}</code>.
-          </p>
-        ) : (
           <div className="f6-plan-guard-cards">
             {actionGuards.map((item) => (
               <article
@@ -522,7 +523,7 @@ export function AutonomyControls({
                 <div className="f6-plan-guard-card-head">
                   <div className="f6-plan-guard-meta">
                     <span className="mono">
-                      <strong>{item.operation}</strong> → {item.target}
+                      <strong>{item.operation.replaceAll("_", " ")}</strong> → {item.target}
                     </span>
                     <span className="f6-muted-inline mono">
                       plan {item.plan_id} v{item.plan_version} · {item.ladder_level} · approval:{" "}
@@ -541,14 +542,16 @@ export function AutonomyControls({
                     <PlanGuardEntryRow
                       key={`${item.action_id}-${entry.guard_id}-${entry.reason_code}-${idx}`}
                       entry={entry}
+                      onInspect={onInspect}
                     />
                   ))}
                 </ul>
+                {item.guards.effective_decision !== "pass" ? (
+                  <p className="f6-muted-note">Review the cited evidence and coordinate with the authorized owner before proposing recovery.</p>
+                ) : null}
               </article>
             ))}
           </div>
-        )}
       </section>
-    </section>
   );
 }

@@ -32,6 +32,7 @@ import type {
   Severity,
   SliEvaluation,
   TrajectoryStep,
+  Verification,
 } from "./types.ts";
 
 const LIFECYCLE_STATES: ReadonlySet<string> = new Set<LifecycleState>([
@@ -301,6 +302,20 @@ export function validateSliEvaluation(data: unknown, path = "sli"): SliEvaluatio
   return obj as unknown as SliEvaluation;
 }
 
+export function validateVerification(data: unknown, path = "verification"): Verification {
+  const obj = expectRecord(data, path);
+  expectString(obj.id, `${path}.id`);
+  expectString(obj.action_ref, `${path}.action_ref`);
+  if (obj.cause_removed !== null) expectBoolean(obj.cause_removed, `${path}.cause_removed`);
+  if (obj.symptom_resolved !== null) expectBoolean(obj.symptom_resolved, `${path}.symptom_resolved`);
+  if (obj.hold_start !== null) expectString(obj.hold_start, `${path}.hold_start`);
+  if (obj.hold_end !== null) expectString(obj.hold_end, `${path}.hold_end`);
+  expectNullableNumber(obj.coverage, `${path}.coverage`);
+  expectStringArray(obj.sli_refs, `${path}.sli_refs`);
+  expectEnum(obj.disposition, new Set(["pass", "hold", "fail", "unknown"]), `${path}.disposition`);
+  return obj as unknown as Verification;
+}
+
 export function validateIncidentView(data: unknown, path = "incident"): IncidentView {
   const obj = expectRecord(data, path);
   expectString(obj.incident_id, `${path}.incident_id`);
@@ -316,6 +331,7 @@ export function validateIncidentView(data: unknown, path = "incident"): Incident
   expectString(scope.environment, `${path}.scope.environment`);
   expectStringArray(obj.sli_refs, `${path}.sli_refs`);
   expectArray(obj.plans, `${path}.plans`);
+  if (obj.verification !== null) validateVerification(obj.verification, `${path}.verification`);
   expectStringArray(obj.gaps, `${path}.gaps`);
   expectStringArray(obj.degraded_sources, `${path}.degraded_sources`);
   expectStringArray(obj.allowed_actions, `${path}.allowed_actions`);

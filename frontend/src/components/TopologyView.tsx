@@ -1,6 +1,6 @@
 import type { TopologyViewProps } from "../state/f456Contracts.ts";
 import { buildTopologyGraph } from "../state/sliViewModel.ts";
-import { DegradedBadge, EmptyState, StatusBadge } from "./StatusStates.tsx";
+import { EmptyState, StatusBadge } from "./StatusStates.tsx";
 
 const KIND_LABELS: Record<"route" | "service" | "target" | "infrastructure", string> = {
   route: "Route",
@@ -17,6 +17,20 @@ export function TopologyView({
 }: TopologyViewProps) {
   const graph = buildTopologyGraph(scope, attribution, plans, degradedSources);
   const nodeById = new Map(graph.nodes.map((node) => [node.id, node]));
+
+  const groups = [
+    { label: "Affected routes", nodes: graph.nodes.filter((node) => node.kind === "route") },
+    { label: "Observed services & infrastructure", nodes: graph.nodes.filter((node) => node.kind === "service" || node.kind === "infrastructure") },
+    { label: "Suspected or planned targets", nodes: graph.nodes.filter((node) => node.provenance === "inferred") },
+  ];
+  const relations: Record<string, string> = {
+    observed_route_target: "Routes to",
+    observed_service_subset: "Includes subset",
+    observed_service_pod: "Runs on pod",
+    observed_cluster_member: "Runs in cluster",
+    inferred_attribution_target: "Suspected cause",
+    inferred_plan_target: "Recovery target",
+  };
 
   return (
     <section className="f4-panel" aria-labelledby="f4-topology-heading">
@@ -43,101 +57,27 @@ export function TopologyView({
         </div>
       </header>
 
-      {degradedSources.length > 0 ? (
-        <DegradedBadge
-          status="Degraded Telemetry Sources"
-          reason={degradedSources.join(", ")}
-        />
-      ) : null}
+      <div className="f4-topology-nodes" aria-label="Reported topology and suspected targets">
+        {groups.map((group) => (
+          <section key={group.label} className="f4-subcard">
+            <h4 className="f4-subcard-title">{group.label}</h4>
+            {group.nodes.length ? (
+              <ul className="topology-node-list">
+                {group.nodes.map((node) => (
+                  <li key={node.id}>
+                    <strong className="f4-node-label mono">{node.label}</strong>
+                    <span className="f4-node-source">{KIND_LABELS[node.kind]} · {node.sourceLabel}</span>
+                    {node.degraded ? <StatusBadge label="Degraded" tone="warning" /> : null}
+                  </li>
+                ))}
+              </ul>
+            ) : <p className="f4-empty-note">None reported.</p>}
+          </section>
+        ))}
+      </div>
 
-      <section className="f4-subcard" aria-labelledby="f4-routes-heading">
-        <div className="f4-subcard-header">
-          <h4 id="f4-routes-heading" className="f4-subcard-title">
-            Affected Routes
-          </h4>
-          <span className="f4-count-label tabular-nums">
-            {graph.affectedRoutes.length} route
-            {graph.affectedRoutes.length === 1 ? "" : "s"}
-          </span>
-        </div>
-
-        {graph.affectedRoutes.length === 0 ? (
-          <p className="f4-empty-note">
-            No affected routes reported in backend scope.
-          </p>
-        ) : (
-          <ul className="f4-route-list">
-            {graph.affectedRoutes.map((route) => (
-              <li key={route} className="f4-route-chip mono">
-                {route}
-              </li>
-            ))}
-          </ul>
-        )}
-      </section>
-
-      <section className="f4-subcard" aria-labelledby="f4-nodes-heading">
-        <div className="f4-subcard-header">
-          <h4 id="f4-nodes-heading" className="f4-subcard-title">
-            Reported Entities
-          </h4>
-          <span className="f4-count-label tabular-nums">
-            {graph.nodes.length} node{graph.nodes.length === 1 ? "" : "s"}
-          </span>
-        </div>
-
-        {graph.nodes.length === 0 ? (
-          <EmptyState
-            title="No topology entities reported"
-            description="Backend scope, attribution, and recovery plans did not report any route, service, infrastructure, or target entities."
-          />
-        ) : (
-          <div className="f4-topology-nodes">
-            {graph.nodes.map((node) => {
-              const isObserved = node.provenance === "observed";
-              return (
-                <article
-                  key={node.id}
-                  className={[
-                    "f4-node-card",
-                    isObserved ? "f4-node-card--observed" : "f4-node-card--inferred",
-                    node.degraded ? "f4-node-card--degraded" : "",
-                  ]
-                    .filter(Boolean)
-                    .join(" ")}
-                >
-                  <div className="f4-node-card-head">
-                    <span className="f4-node-kind">{KIND_LABELS[node.kind]}</span>
-                    <div className="f4-badge-row">
-                      <StatusBadge
-                        label={isObserved ? "Observed" : "Inferred"}
-                        tone={isObserved ? "success" : "warning"}
-                      />
-                      {node.degraded ? (
-                        <StatusBadge label="Degraded" tone="warning" />
-                      ) : null}
-                    </div>
-                  </div>
-                  <div className="f4-node-label mono">{node.label}</div>
-                  <div className="f4-node-source">
-                    Source: <span className="mono">{node.sourceLabel}</span>
-                  </div>
-                </article>
-              );
-            })}
-          </div>
-        )}
-      </section>
-
-      <section className="f4-subcard" aria-labelledby="f4-edges-heading">
-        <div className="f4-subcard-header">
-          <h4 id="f4-edges-heading" className="f4-subcard-title">
-            Dependency Edges
-          </h4>
-          <span className="f4-count-label tabular-nums">
-            {graph.edges.length} edge{graph.edges.length === 1 ? "" : "s"}
-          </span>
-        </div>
+      <details className="f4-subcard">
+        <summary className="f4-subcard-title">Dependency connections ({graph.edges.length})</summary>
 
         {graph.edges.length === 0 ? (
           <EmptyState
@@ -166,7 +106,7 @@ export function TopologyView({
                       <td className="mono f4-cell-strong">
                         {fromNode ? fromNode.label : edge.fromId}
                       </td>
-                      <td className="mono f4-cell-nowrap">{edge.relation}</td>
+                      <td>{relations[edge.relation] ?? edge.relation}</td>
                       <td className="mono f4-cell-strong">
                         {toNode ? toNode.label : edge.toId}
                       </td>
@@ -184,7 +124,7 @@ export function TopologyView({
             </table>
           </div>
         )}
-      </section>
+      </details>
     </section>
   );
 }

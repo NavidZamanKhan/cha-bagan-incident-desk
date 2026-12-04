@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useRef, useState, type FormEvent } from "react";
 import type { RunReading, ScenarioSummary } from "../api/index.ts";
 import { formatNullableMetric, formatNullableText } from "../components/IncidentBadges.tsx";
 import {
@@ -43,35 +43,27 @@ export function ScenariosPage({ client, mode, onOpenIncident }: ScenariosPagePro
   const [datasetRef, setDatasetRef] = useState<string>("");
   const [reading, setReading] = useState<RunReading>("corrected");
   const [seedInput, setSeedInput] = useState<string>("");
-
-  useEffect(() => {
-    if (scenarios.length === 0) {
-      setDatasetRef("");
-      return;
-    }
-    const stillExists = scenarios.some((item) => item.dataset_ref === datasetRef);
-    if (!stillExists) {
-      setDatasetRef(scenarios[0].dataset_ref);
-    }
-  }, [scenarios, datasetRef]);
+  const runHeadingRef = useRef<HTMLHeadingElement>(null);
 
   const parsedSeed = parseOptionalSeed(seedInput);
-  const selectedScenario = scenarios.find((item) => item.dataset_ref === datasetRef) ?? null;
+  const selectedScenario = scenarios.find((item) => item.dataset_ref === datasetRef) ?? scenarios[0];
 
   const handleSubmit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (state.launching || !datasetRef || !parsedSeed.valid) {
+    if (state.launching || !selectedScenario || !parsedSeed.valid) {
       return;
     }
     void launchScenario({
-      dataset_ref: datasetRef,
+      dataset_ref: selectedScenario.dataset_ref,
       reading,
       seed: parsedSeed.value,
     });
+    runHeadingRef.current?.focus();
   };
 
   const activeRun = state.activeRun;
   const suppressed = state.suppressedObservation;
+  const primaryTier = suppressed?.sli.tiers[0];
 
   return (
     <div className="scenarios-page">
@@ -81,17 +73,6 @@ export function ScenariosPage({ client, mode, onOpenIncident }: ScenariosPagePro
             <h2 id="scenario-launcher-heading" className="section-title">
               Scenario Catalog &amp; Replay Launcher
             </h2>
-            <p className="section-subtitle">
-              Catalog source:{" "}
-              <span className="mono">{mode === "mock" ? "MOCK MODE" : "LIVE API"}</span>
-              {state.catalog ? (
-                <>
-                  {" "}
-                  &middot; Default reading:{" "}
-                  <span className="mono">{formatNullableText(state.catalog.reading)}</span>
-                </>
-              ) : null}
-            </p>
           </div>
           <button
             type="button"
@@ -134,111 +115,110 @@ export function ScenariosPage({ client, mode, onOpenIncident }: ScenariosPagePro
 
         {scenarios.length > 0 ? (
           <>
-            <div className="scenario-catalog-grid" role="list" aria-label="Available scenarios">
-              {scenarios.map((scenario) => {
-                const isSelected = scenario.dataset_ref === datasetRef;
-                return (
-                  <button
-                    key={scenario.dataset_ref}
-                    type="button"
-                    role="listitem"
-                    className={
-                      isSelected
-                        ? "scenario-catalog-item scenario-catalog-item--selected"
-                        : "scenario-catalog-item"
-                    }
-                    aria-pressed={isSelected}
-                    disabled={state.launching}
-                    onClick={() => setDatasetRef(scenario.dataset_ref)}
-                  >
-                    <div className="scenario-catalog-item-head">
-                      <span className="mono scenario-id-tag">{scenario.id}</span>
-                      {isSelected ? <StatusBadge label="Selected" tone="info" /> : null}
-                    </div>
-                    <div className="scenario-catalog-title">{scenario.title}</div>
-                    <div className="mono scenario-dataset-ref">{scenario.dataset_ref}</div>
-                  </button>
-                );
-              })}
-            </div>
-
             <form className="scenario-form" onSubmit={handleSubmit} noValidate>
               <div className="form-field form-field--wide">
-                <label htmlFor="scenario-dataset-select" className="form-label">
-                  Scenario Dataset (<span className="mono">dataset_ref</span>)
-                </label>
-                <select
-                  id="scenario-dataset-select"
-                  className="form-select mono"
-                  value={datasetRef}
-                  disabled={state.launching}
-                  onChange={(event) => setDatasetRef(event.target.value)}
-                >
-                  {scenarios.map((scenario) => (
-                    <option key={scenario.dataset_ref} value={scenario.dataset_ref}>
-                      {scenario.id} — {scenario.title} ({scenario.dataset_ref})
-                    </option>
-                  ))}
-                </select>
-                {selectedScenario ? (
-                  <span className="form-hint">
-                    Selected: <strong>{selectedScenario.title}</strong>
-                  </span>
-                ) : null}
-              </div>
-
-              <div className="form-field">
-                <label htmlFor="scenario-reading-select" className="form-label">
-                  Reading
-                </label>
-                <select
-                  id="scenario-reading-select"
-                  className="form-select"
-                  value={reading}
-                  disabled={state.launching}
-                  onChange={(event) => setReading(event.target.value as RunReading)}
-                >
-                  {RUN_READINGS.map((option) => (
-                    <option key={option.value} value={option.value}>
-                      {option.label}
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              <div className="form-field">
-                <label htmlFor="scenario-seed-input" className="form-label">
-                  Seed (optional integer)
-                </label>
-                <input
-                  id="scenario-seed-input"
-                  type="number"
-                  step={1}
-                  inputMode="numeric"
-                  className="form-input mono tabular-nums"
-                  placeholder="Default"
-                  value={seedInput}
-                  disabled={state.launching}
-                  aria-invalid={!parsedSeed.valid}
-                  onChange={(event) => setSeedInput(event.target.value)}
-                />
-                {!parsedSeed.valid ? (
-                  <span className="form-error" role="alert">
-                    Seed must be a whole integer or left blank.
-                  </span>
-                ) : null}
+                <span className="form-label">Selected Scenario</span>
+                <div className="scenario-selected-summary">
+                  {selectedScenario ? (
+                    <>
+                      <span className="mono scenario-id-tag">{selectedScenario.id}</span>{" "}
+                      <strong>{selectedScenario.title}</strong>{" "}
+                      <span className="mono scenario-dataset-ref">
+                        ({selectedScenario.dataset_ref})
+                      </span>
+                    </>
+                  ) : (
+                    <span>Choose a scenario card below</span>
+                  )}
+                </div>
               </div>
 
               <div className="form-actions">
                 <button
                   type="submit"
                   className="btn-primary"
-                  disabled={state.launching || !datasetRef || !parsedSeed.valid}
+                  disabled={state.launching || !selectedScenario || !parsedSeed.valid}
                 >
                   {state.launching ? "Launching Run..." : "Launch Run"}
                 </button>
               </div>
+
+              <details className="scenario-advanced-options">
+                <summary className="form-label">Replay options (Reading &amp; Seed)</summary>
+                <div className="scenario-advanced-grid">
+                  <div className="form-field">
+                    <label htmlFor="scenario-reading-select" className="form-label">
+                      Reading
+                    </label>
+                    <select
+                      id="scenario-reading-select"
+                      className="form-select"
+                      value={reading}
+                      disabled={state.launching}
+                      onChange={(event) => setReading(event.target.value as RunReading)}
+                    >
+                      {RUN_READINGS.map((option) => (
+                        <option key={option.value} value={option.value} disabled={mode === "live" && option.value !== "corrected"}>
+                          {option.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div className="form-field">
+                    <label htmlFor="scenario-seed-input" className="form-label">
+                      Seed (optional integer)
+                    </label>
+                    <input
+                      id="scenario-seed-input"
+                      type="number"
+                      step={1}
+                      inputMode="numeric"
+                      className="form-input mono tabular-nums"
+                      placeholder={mode === "live" ? "Catalog seed" : "Default"}
+                      value={seedInput}
+                      disabled={state.launching || mode === "live"}
+                      aria-invalid={!parsedSeed.valid}
+                      onChange={(event) => setSeedInput(event.target.value)}
+                    />
+                    {mode === "live" ? <span className="form-hint">This API replays the corrected catalog with its recorded seed.</span> : null}
+                    {!parsedSeed.valid ? (
+                      <span className="form-error" role="alert">
+                        Seed must be a whole integer or left blank.
+                      </span>
+                    ) : null}
+                  </div>
+                </div>
+              </details>
             </form>
+
+            <div className="scenario-catalog-grid" role="list" aria-label="Available scenarios">
+              {scenarios.map((scenario) => {
+                const isSelected = scenario.dataset_ref === selectedScenario?.dataset_ref;
+                return (
+                  <div key={scenario.dataset_ref} role="listitem">
+                    <button
+                      type="button"
+                      className={
+                        isSelected
+                          ? "scenario-catalog-item scenario-catalog-item--selected"
+                          : "scenario-catalog-item"
+                      }
+                      aria-pressed={isSelected}
+                      disabled={state.launching}
+                      onClick={() => setDatasetRef(scenario.dataset_ref)}
+                    >
+                      <div className="scenario-catalog-item-head">
+                        <span className="mono scenario-id-tag">{scenario.id}</span>
+                        {isSelected ? <StatusBadge label="Selected" tone="info" /> : null}
+                      </div>
+                      <div className="scenario-catalog-title">{scenario.title}</div>
+                      <div className="mono scenario-dataset-ref">{scenario.dataset_ref}</div>
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
           </>
         ) : null}
 
@@ -274,7 +254,7 @@ export function ScenariosPage({ client, mode, onOpenIncident }: ScenariosPagePro
       <section className="panel run-status-card" aria-labelledby="run-status-heading">
         <div className="section-header-row">
           <div>
-            <h2 id="run-status-heading" className="section-title">
+            <h2 ref={runHeadingRef} id="run-status-heading" tabIndex={-1} className="section-title">
               Active Replay Run Status
             </h2>
             <p className="section-subtitle">
@@ -321,7 +301,7 @@ export function ScenariosPage({ client, mode, onOpenIncident }: ScenariosPagePro
                 />
               ) : null}
               {state.activeRunOutcome === "incident_created" ? (
-                <StatusBadge label="Incident Created" tone="success" prefix="Outcome" />
+                <StatusBadge label={activeRun.provisional ? "Provisional Record" : "Incident Created"} tone={activeRun.provisional ? "warning" : "success"} prefix="Outcome" />
               ) : null}
               {state.activeRunOutcome === "suppressed" ? (
                 <StatusBadge label="Suppressed / No Page" tone="warning" prefix="Outcome" />
@@ -354,11 +334,11 @@ export function ScenariosPage({ client, mode, onOpenIncident }: ScenariosPagePro
             {state.activeRunOutcome === "incident_created" && activeRun.incident_id ? (
               <div className="run-outcome-banner run-outcome-banner--created" role="status">
                 <div>
-                  <strong>Incident Created</strong>
+                  <strong>{activeRun.provisional ? "Provisional replay record created" : "Incident created"}</strong>
                   <p className="run-outcome-text">
-                    Backend created incident{" "}
-                    <code className="mono">{activeRun.incident_id}</code> for run{" "}
-                    <code className="mono">{activeRun.id}</code>.
+                    {activeRun.provisional
+                      ? "The backend accepted this replay and returned a provisional record. A paging decision is unavailable."
+                      : "Open the incident to inspect scope, customer impact, and recovery options."}
                   </p>
                 </div>
                 <button
@@ -386,6 +366,9 @@ export function ScenariosPage({ client, mode, onOpenIncident }: ScenariosPagePro
                 </p>
                 {suppressed ? (
                   <div className="suppressed-observation-box">
+                    {suppressed.decision === "NO_FAST_PAGE" ? (
+                      <p className="run-outcome-text">The backend reported that this observation did not qualify for a fast page. The evaluation and applied exclusions are below.</p>
+                    ) : null}
                     <div className="kv-list">
                       <div className="kv-row">
                         <span className="kv-label">Decision</span>
@@ -406,13 +389,35 @@ export function ScenariosPage({ client, mode, onOpenIncident }: ScenariosPagePro
                         </span>
                       </div>
                       <div className="kv-row">
-                        <span className="kv-label">SLI Counts (good / bad / total)</span>
+                        <span className="kv-label">User-Visible Counts (good / bad / total)</span>
                         <span className="kv-value mono tabular-nums">
                           {formatNullableMetric(suppressed.sli.good)} /{" "}
                           {formatNullableMetric(suppressed.sli.bad)} /{" "}
                           {formatNullableMetric(suppressed.sli.total)}
                         </span>
                       </div>
+                      {primaryTier ? (
+                        <div className="kv-row">
+                          <span className="kv-label">Primary Burn Rate vs Threshold</span>
+                          <span className="kv-value mono tabular-nums">
+                            Short:{" "}
+                            {primaryTier.burn_short !== null
+                              ? `${primaryTier.burn_short.toFixed(2)}x`
+                              : "Unknown"}{" "}
+                            / Long:{" "}
+                            {primaryTier.burn_long !== null
+                              ? `${primaryTier.burn_long.toFixed(2)}x`
+                              : "Unknown"}{" "}
+                            vs {primaryTier.threshold}x threshold (
+                            {primaryTier.page_decision === false
+                              ? "No Page"
+                              : primaryTier.page_decision === true
+                                ? "Page"
+                                : "Unknown"}
+                            )
+                          </span>
+                        </div>
+                      ) : null}
                       <div className="kv-row">
                         <span className="kv-label">Exclusions Applied</span>
                         <span className="kv-value mono tabular-nums">
@@ -420,6 +425,17 @@ export function ScenariosPage({ client, mode, onOpenIncident }: ScenariosPagePro
                         </span>
                       </div>
                     </div>
+
+                    {suppressed.sli.exclusions.length > 0 ? (
+                      <ul className="gaps-list" aria-label="Applied exclusion rules">
+                        {suppressed.sli.exclusions.map((ex) => (
+                          <li key={ex.rule} className="mono tabular-nums">
+                            <strong>{ex.rule}</strong>: removed {ex.removed_bad.toLocaleString()} bad
+                            / {ex.removed_total.toLocaleString()} total requests
+                          </li>
+                        ))}
+                      </ul>
+                    ) : null}
 
                     {suppressed.gaps.length > 0 ? (
                       <div className="suppressed-gaps">
@@ -456,42 +472,45 @@ export function ScenariosPage({ client, mode, onOpenIncident }: ScenariosPagePro
               </div>
             ) : null}
 
-            <dl className="detail-meta-grid">
-              <div className="meta-item">
-                <dt>Run ID</dt>
-                <dd className="mono">{activeRun.id}</dd>
-              </div>
-              <div className="meta-item">
-                <dt>Dataset Ref</dt>
-                <dd className="mono">{activeRun.dataset_ref}</dd>
-              </div>
-              <div className="meta-item">
-                <dt>Reading</dt>
-                <dd className="mono">{activeRun.reading}</dd>
-              </div>
-              <div className="meta-item">
-                <dt>Seed</dt>
-                <dd className="mono tabular-nums">{formatNullableMetric(activeRun.seed)}</dd>
-              </div>
-              <div className="meta-item">
-                <dt>Clock Mode</dt>
-                <dd className="mono">{activeRun.clock_mode}</dd>
-              </div>
-              <div className="meta-item">
-                <dt>Adapter Profile</dt>
-                <dd className="mono">{formatNullableText(activeRun.adapter_profile)}</dd>
-              </div>
-              <div className="meta-item">
-                <dt>Config Version</dt>
-                <dd className="mono">{formatNullableText(activeRun.config_version)}</dd>
-              </div>
-              <div className="meta-item">
-                <dt>Incident ID</dt>
-                <dd className="mono">
-                  {activeRun.incident_id ? activeRun.incident_id : "null"}
-                </dd>
-              </div>
-            </dl>
+            <details className="scenario-run-details">
+              <summary className="form-label">Run provenance &amp; configuration metadata</summary>
+              <dl className="detail-meta-grid">
+                <div className="meta-item">
+                  <dt>Run ID</dt>
+                  <dd className="mono">{activeRun.id}</dd>
+                </div>
+                <div className="meta-item">
+                  <dt>Dataset Ref</dt>
+                  <dd className="mono">{activeRun.dataset_ref}</dd>
+                </div>
+                <div className="meta-item">
+                  <dt>Reading</dt>
+                  <dd className="mono">{activeRun.reading}</dd>
+                </div>
+                <div className="meta-item">
+                  <dt>Seed</dt>
+                  <dd className="mono tabular-nums">{formatNullableMetric(activeRun.seed)}</dd>
+                </div>
+                <div className="meta-item">
+                  <dt>Clock Mode</dt>
+                  <dd className="mono">{activeRun.clock_mode}</dd>
+                </div>
+                <div className="meta-item">
+                  <dt>Adapter Profile</dt>
+                  <dd className="mono">{formatNullableText(activeRun.adapter_profile)}</dd>
+                </div>
+                <div className="meta-item">
+                  <dt>Config Version</dt>
+                  <dd className="mono">{formatNullableText(activeRun.config_version)}</dd>
+                </div>
+                <div className="meta-item">
+                  <dt>Incident ID</dt>
+                  <dd className="mono">
+                    {activeRun.incident_id ? activeRun.incident_id : "null"}
+                  </dd>
+                </div>
+              </dl>
+            </details>
           </div>
         ) : null}
       </section>

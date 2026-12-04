@@ -32,8 +32,14 @@ function formatRawPreview(raw: Record<string, unknown>): string {
   }
 }
 
-export function EvidenceExplorer({ client, mode, incident }: EvidenceExplorerProps) {
-  const allRefs = useMemo(() => collectIncidentEvidenceRefs(incident), [incident]);
+export function EvidenceExplorer({
+  client,
+  mode,
+  incident,
+  requestedRef = null,
+  onRequestedRefHandled,
+}: EvidenceExplorerProps & { requestedRef?: string | null; onRequestedRefHandled: () => void }) {
+  const incidentRefs = useMemo(() => collectIncidentEvidenceRefs(incident), [incident]);
   const [filterQuery, setFilterQuery] = useState<string>("");
 
   const controllerRef = useRef<EvidenceLookupController | null>(null);
@@ -65,6 +71,11 @@ export function EvidenceExplorer({ client, mode, incident }: EvidenceExplorerPro
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  const firstRef = incidentRefs[0] ?? null;
+  const headingRef = useRef<HTMLHeadingElement>(null);
+  const handleRequestedRef = useRef(onRequestedRefHandled);
+  handleRequestedRef.current = onRequestedRefHandled;
+
   useEffect(() => {
     const controller = controllerRef.current;
     if (controller !== null && !controller.isDisposed()) {
@@ -73,12 +84,22 @@ export function EvidenceExplorer({ client, mode, incident }: EvidenceExplorerPro
     setFilterQuery("");
   }, [client, mode, incident.incident_id]);
 
-  const filteredRefs = useMemo(
-    () => filterEvidenceRefs(allRefs, filterQuery),
-    [allRefs, filterQuery],
-  );
+  useEffect(() => {
+    const controller = controllerRef.current;
+    if (!controller || controller.isDisposed()) return;
+    if (requestedRef) {
+      setFilterQuery("");
+      void controller.inspectRef(requestedRef);
+      headingRef.current?.focus();
+      handleRequestedRef.current();
+    } else if (firstRef && controller.getState().selectedRef === null) {
+      void controller.inspectRef(firstRef);
+    }
+  }, [client, mode, incident.incident_id, requestedRef, firstRef]);
 
   const selectedRef = lookupState.selectedRef;
+  const allRefs = selectedRef && !incidentRefs.includes(selectedRef) ? [selectedRef, ...incidentRefs] : incidentRefs;
+  const filteredRefs = filterEvidenceRefs(allRefs, filterQuery);
   const activeEntry = selectedRef !== null ? (lookupState.entries[selectedRef] ?? null) : null;
   const inspectedEvidence = activeEntry?.data ?? null;
 
@@ -100,11 +121,9 @@ export function EvidenceExplorer({ client, mode, incident }: EvidenceExplorerPro
     <section className="panel f5-panel" aria-label="Evidence Explorer">
       <div className="section-header-row">
         <div>
-          <h3 className="section-title">Evidence Explorer</h3>
+          <h3 ref={headingRef} tabIndex={-1} className="section-title">Evidence Explorer</h3>
           <p className="section-subtitle">
-            Backend-referenced evidence IDs for{" "}
-            <span className="mono">{incident.incident_id}</span>. Select any ref to inspect via{" "}
-            <span className="mono">GET /api/v1/evidence/&#123;ref&#125;</span>.
+            Select an evidence reference to inspect its source and provenance.
           </p>
         </div>
 
@@ -112,10 +131,6 @@ export function EvidenceExplorer({ client, mode, incident }: EvidenceExplorerPro
           <StatusBadge
             label={`${allRefs.length} ref${allRefs.length === 1 ? "" : "s"}`}
             tone={allRefs.length > 0 ? "info" : "neutral"}
-          />
-          <StatusBadge
-            label={mode === "live" ? "LIVE API" : "MOCK MODE"}
-            tone={mode === "live" ? "info" : "warning"}
           />
         </div>
       </div>
