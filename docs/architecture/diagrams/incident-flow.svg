@@ -17,7 +17,7 @@
 <path d="M 905 499 C 942.5 499, 942.5 499, 980 499" fill="none" stroke="#B37B33" stroke-width="2.5" stroke-dasharray="8 7" marker-end="url(#arrow)"/>
 <path d="M 1245 499 C 1282.5 499, 1282.5 499, 1320 499" fill="none" stroke="#B37B33" stroke-width="2.5" stroke-dasharray="8 7" marker-end="url(#arrow)"/><g><rect x="55" y="145" width="230" height="108" rx="16" fill="#FFFFFF" stroke="#D8E2EC" stroke-width="1.5" filter="url(#shadow)"/>
       <rect x="55" y="145" width="7" height="108" rx="3" fill="#087F75"/>
-      <text x="74" y="177" class="node-title">Generate / intake</text>
+      <text x="74" y="177" class="node-title">Fixture intake</text>
       <text x="74" y="205" class="body">POST /api/v1/runs</text><text x="74" y="225" class="body">Run + incident event</text></g>
 <g><rect x="355" y="145" width="230" height="108" rx="16" fill="#FFFFFF" stroke="#D8E2EC" stroke-width="1.5" filter="url(#shadow)"/>
       <rect x="355" y="145" width="7" height="108" rx="3" fill="#087F75"/>
@@ -26,7 +26,7 @@
 <g><rect x="655" y="145" width="250" height="108" rx="16" fill="#FFFFFF" stroke="#D8E2EC" stroke-width="1.5" filter="url(#shadow)"/>
       <rect x="655" y="145" width="7" height="108" rx="3" fill="#087F75"/>
       <text x="674" y="177" class="node-title">Evidence</text>
-      <text x="674" y="205" class="body">18 linked refs in Scenario A</text><text x="674" y="225" class="body">Run-scoped provenance</text></g>
+      <text x="674" y="205" class="body">26 refs in live replay</text><text x="674" y="225" class="body">Run-scoped provenance</text></g>
 <g><rect x="980" y="145" width="265" height="108" rx="16" fill="#FFFFFF" stroke="#D8E2EC" stroke-width="1.5" filter="url(#shadow)"/>
       <rect x="980" y="145" width="7" height="108" rx="3" fill="#B4454C"/>
       <text x="999" y="177" class="node-title">Attribution</text>

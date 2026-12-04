@@ -358,7 +358,7 @@ class PipelineOrchestrator:
         evidence_refs = tuple(item.id for item in bundle.evidence)
         impact: ImpactAssessment | None = None
         impact_gap: str | None = None
-        if simulated_output or not bundle.evidence or gaps:
+        if simulated_output or not bundle.evidence:
             impact_gap = "EVIDENCE_INSUFFICIENT"
         elif self.components.measure_impact is None:
             impact_gap = "IMPACT_ENGINE_UNAVAILABLE"

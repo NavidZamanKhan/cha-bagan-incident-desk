@@ -96,9 +96,9 @@ const diagrams: Diagram[] = [
     name: "incident-flow", title: "Incident data flow",
     subtitle: "One event-backed run | green = integrated | blue = simulated | amber/red = blocked or unavailable",
     boxes: [
-      box("start", 55, 145, 230, 108, "Generate / intake", "implemented", "POST /api/v1/runs", "Run + incident event"),
+      box("start", 55, 145, 230, 108, "Fixture intake", "implemented", "POST /api/v1/runs", "Run + incident event"),
       box("observe", 355, 145, 230, 108, "Detect / SLI", "implemented", "Canonical evaluator", "Budget and severity"),
-      box("correlate", 655, 145, 250, 108, "Evidence", "implemented", "18 linked refs in Scenario A", "Run-scoped provenance"),
+      box("correlate", 655, 145, 250, 108, "Evidence", "implemented", "26 refs in live replay", "Run-scoped provenance"),
       box("attribute", 980, 145, 265, 108, "Attribution", "unavailable", "No integrated attributor", "ATTRIBUTOR_UNAVAILABLE"),
       box("plan", 1320, 145, 230, 108, "Recovery plan", "degraded", "Optional injected planner", "No integrated binding"),
       box("approval", 55, 445, 230, 108, "Human checkpoint", "implemented", "Bearer role + exact digest", "Versioned audit event"),

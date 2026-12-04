@@ -47,7 +47,11 @@ def test_canonical_replay_populations_and_unknown_windows(
         assert sli["budget"]["basis"] == "projected"
         view = client.get(f"/api/v1/incidents/{incident_id}").json()
         assert view["sli_refs"] == [sli["id"]]
-        assert view["impact"] is None
+        assert view["impact"]["users_failed_requests"] == expected_bad
+        assert view["severity"] == ("SEV-2" if scenario == "B" else "SEV-1")
+        impact_event = next(e for e in events if e["payload"].get("stage") == "impact")
+        assert impact_event["event_type"] == "severity_changed"
+        assert impact_event["evidence_refs"]
         assert view["allowed_actions"] == []
 
 

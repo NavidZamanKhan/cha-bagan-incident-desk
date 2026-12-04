@@ -111,6 +111,7 @@ from backend.contracts import (
     canonical_payload_digest,
 )
 from backend.domain.safety import evaluate_guards
+from backend.domain.signals.impact import measure_impact
 from backend.intelligence.evidence.correlator import correlate
 
 _ROOT = Path(__file__).resolve().parents[2] / "fixtures" / "corrected"
@@ -437,6 +438,7 @@ def create_app(
             normalize_requests=signals_sli[0],
             evaluate_sli=signals_sli[1],
             correlate=correlate,
+            measure_impact=measure_impact,
         )
     profiles = pipeline_profiles or default_profiles
     selected_profile = os.getenv("CHA_BAGAN_PIPELINE_PROFILE", "contract_double")
