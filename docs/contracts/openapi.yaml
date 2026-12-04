@@ -1,0 +1,819 @@
+openapi: 3.1.0
+info:
+  title: Cha-Bagan Incident Desk API
+  version: 0.1.0-rev2
+  description: >
+    Shared HTTP surface for Cha-Bagan Incident Desk (Contract v0.1 Review Revision 2).
+    Base path /api/v1 for application resources; /livez, /readyz, /metrics at root.
+servers:
+  - url: /
+paths:
+  /livez:
+    get:
+      summary: Process liveness probe
+      responses:
+        "200":
+          description: Alive
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status]
+                properties:
+                  status: { type: string }
+  /readyz:
+    get:
+      summary: Dependency readiness probe
+      responses:
+        "200":
+          description: Ready
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status]
+                properties:
+                  status: { type: string }
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+  /metrics:
+    get:
+      summary: Prometheus platform metrics scrape
+      responses:
+        "200":
+          description: OpenMetrics text
+  /api/v1/session:
+    post:
+      summary: Select seeded demo session actor and capabilities
+      responses:
+        "200":
+          description: Role-bound session
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Actor"
+  /api/v1/services:
+    get:
+      summary: Service directory with owners and edge membership
+      responses:
+        "200":
+          description: Service directory
+  /api/v1/slo:
+    get:
+      summary: Configured SLO objectives, exclusions, methods, and recovery ladder
+      responses:
+        "200":
+          description: SLO configuration list
+  /api/v1/slo/{scope_id}:
+    put:
+      summary: Update versioned SLO policy
+      parameters:
+        - name: scope_id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "202":
+          description: Recompute job accepted
+  /api/v1/slo/{scope_id}/export:
+    get:
+      summary: Export Prometheus alert rules as YAML
+      parameters:
+        - name: scope_id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: YAML alert rules
+  /api/v1/scenarios:
+    get:
+      summary: Approved fixture catalog with provenance
+      responses:
+        "200":
+          description: Scenario list
+  /api/v1/runs:
+    post:
+      summary: Start a replay or live evaluation run
+      responses:
+        "202":
+          description: Run accepted
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Run"
+  /api/v1/runs/{run_id}:
+    get:
+      summary: Get run status, coverage, and incident links
+      parameters:
+        - name: run_id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Run details
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Run"
+        "404":
+          $ref: "#/components/responses/NotFound"
+  /api/v1/observations:
+    get:
+      summary: Query normalized requests, metrics, logs, and spans
+      responses:
+        "200":
+          description: Observation page
+  /api/v1/evidence/{ref}:
+    get:
+      summary: Retrieve raw + normalized evidence and drill-down query metadata
+      parameters:
+        - name: ref
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Evidence reference
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EvidenceRef"
+        "404":
+          $ref: "#/components/responses/NotFound"
+  /api/v1/revisions:
+    get:
+      summary: Query normalized configuration changes from all four sources
+      responses:
+        "200":
+          description: Change records with per-source receipts
+  /api/v1/incidents:
+    get:
+      summary: List incidents
+      responses:
+        "200":
+          description: Paginated IncidentView list
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/IncidentPage"
+  /api/v1/incidents/{id}:
+    get:
+      summary: Get canonical IncidentView
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Canonical desk view
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/IncidentView"
+        "404":
+          $ref: "#/components/responses/NotFound"
+    patch:
+      summary: Mutate severity, reopen, resume, or request review
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+        - $ref: "#/components/parameters/IfMatchHeader"
+      responses:
+        "200":
+          description: Updated IncidentView
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/IncidentView"
+        "409":
+          $ref: "#/components/responses/Conflict"
+  /api/v1/incidents/{id}/attribution:
+    post:
+      summary: Confirm, correct, or decline causal attribution
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+        - $ref: "#/components/parameters/IfMatchHeader"
+      responses:
+        "200":
+          description: Attribution recorded
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Attribution"
+        "409":
+          $ref: "#/components/responses/Conflict"
+  /api/v1/incidents/{id}/plans:
+    post:
+      summary: Propose a versioned recovery plan
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "201":
+          description: Versioned recovery plan
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RecoveryPlan"
+  /api/v1/incidents/{id}/approvals:
+    post:
+      summary: Approve, edit, reject, or escalate a plan/action
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+        - $ref: "#/components/parameters/IfMatchHeader"
+      responses:
+        "200":
+          description: Human decision recorded
+        "409":
+          $ref: "#/components/responses/Conflict"
+  /api/v1/incidents/{id}/actions:
+    post:
+      summary: Execute or dry-run a recovery action (idempotent)
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Dry-run or completed replay receipt
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EffectReceipt"
+        "202":
+          description: Action queued
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EffectReceipt"
+        "409":
+          $ref: "#/components/responses/Conflict"
+  /api/v1/commands/{command_id}:
+    get:
+      summary: Lookup command receipt and outcome
+      parameters:
+        - name: command_id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Command receipt
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EffectReceipt"
+        "404":
+          $ref: "#/components/responses/NotFound"
+  /api/v1/incidents/{id}/verification:
+    post:
+      summary: Request or inspect post-action recovery verification
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Verification result
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Verification"
+        "202":
+          description: Verification job pending
+  /api/v1/incidents/{id}/closure:
+    post:
+      summary: Close incident with verified recovery reference
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+        - $ref: "#/components/parameters/IfMatchHeader"
+      responses:
+        "200":
+          description: Incident closed
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/IncidentClosure"
+        "409":
+          $ref: "#/components/responses/Conflict"
+  /api/v1/history/{entity_id}:
+    get:
+      summary: Ordered event history for incident, plan, or action
+      parameters:
+        - name: entity_id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Event envelope page
+  /api/v1/incidents/{id}/trajectory:
+    get:
+      summary: Agent trajectory steps, guard decisions, and tool receipts
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Trajectory steps
+  /api/v1/incidents/{id}/control:
+    post:
+      summary: Takeover, lower, or set incident autonomy level
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+        - $ref: "#/components/parameters/IfMatchHeader"
+      responses:
+        "200":
+          description: Control event recorded
+  /api/v1/controls/kill-switch:
+    put:
+      summary: Enable or disable global L0 kill switch
+      responses:
+        "200":
+          description: Global kill-switch state updated
+  /api/v1/incidents/{id}/corrections:
+    post:
+      summary: Record approved human correction precedent
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "201":
+          description: Correction created
+  /api/v1/incidents/{id}/review:
+    get:
+      summary: Generate or fetch Post-Incident Review (PIR)
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: PIR document
+  /api/v1/evaluation:
+    get:
+      summary: Calibration counts and denominators
+      responses:
+        "200":
+          description: Calibration summary
+  /api/v1/platform:
+    get:
+      summary: Platform health, telemetry freshness, alerts, and queue status
+      responses:
+        "200":
+          description: Platform health view
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PlatformHealth"
+
+components:
+  parameters:
+    IfMatchHeader:
+      name: If-Match
+      in: header
+      required: false
+      schema: { type: string }
+  responses:
+    NotFound:
+      description: Entity not found
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorBody"
+    Conflict:
+      description: Guard refusal, approval required, stale version, or verification missing
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorBody"
+    ServiceUnavailable:
+      description: Essential store or source unavailable
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorBody"
+  schemas:
+    ErrorBody:
+      type: object
+      additionalProperties: false
+      required: [error, message, detail]
+      properties:
+        error: { type: string }
+        message: { type: string }
+        detail: { type: string }
+    TimeWindow:
+      type: object
+      required: [start, end]
+      properties:
+        start: { type: string }
+        end: { type: string }
+        step_s: { type: [integer, "null"] }
+    Scope:
+      type: object
+      required: [environment]
+      properties:
+        environment: { type: string }
+        service: { type: [string, "null"] }
+        route: { type: [string, "null"] }
+        merchant: { type: [string, "null"] }
+        pod: { type: [string, "null"] }
+        reporter: { type: [string, "null"] }
+        cluster: { type: [string, "null"] }
+        subset: { type: [string, "null"] }
+    Actor:
+      type: object
+      required: [subject, role]
+      properties:
+        subject: { type: string }
+        role:
+          type: string
+          enum: [sre_on_call, sre_lead, mesh_owner, service_owner, manager, agent, system]
+    Run:
+      type: object
+      required: [id, dataset_ref, reading, source_hash, clock_mode, original_window, mapped_window, adapter_profile, config_version, status]
+      properties:
+        id: { type: string }
+        dataset_ref: { type: string }
+        reading: { type: string, enum: [part1, corrected, advanced, fault, supplement] }
+        seed: { type: [integer, "null"] }
+        source_hash: { type: string }
+        clock_mode: { type: string, enum: [replay, live] }
+        original_window: { $ref: "#/components/schemas/TimeWindow" }
+        mapped_window: { $ref: "#/components/schemas/TimeWindow" }
+        adapter_profile: { type: string }
+        config_version: { type: string }
+        status: { type: string, enum: [queued, running, completed, degraded, failed] }
+    EvidenceRef:
+      type: object
+      required: [id, run_id, kind, entity_ref, source_ref, raw_digest, adapter, quality]
+      properties:
+        id: { type: string }
+        run_id: { type: string }
+        kind: { type: string, enum: [request, metric, log, span, change, controller, operator] }
+        entity_ref: { type: string }
+        source_ref: { type: string }
+        raw_digest: { type: string }
+        observed_at: { type: [string, "null"] }
+        window:
+          oneOf:
+            - $ref: "#/components/schemas/TimeWindow"
+            - { type: "null" }
+        adapter: { type: string }
+        join_method: { type: [string, "null"], enum: [exact, aggregate, temporal_semantic, null] }
+        quality: { type: string, enum: [measured, partial, projected, unavailable] }
+    ErrorBudget:
+      type: object
+      required: [horizon_s, allowance, spent, remaining, basis]
+      properties:
+        horizon_s: { type: integer }
+        allowance: { type: [number, "null"] }
+        spent: { type: [number, "null"] }
+        remaining: { type: [number, "null"] }
+        basis: { type: string, enum: [measured, partial, projected] }
+    ExclusionSummary:
+      type: object
+      required: [rule, removed_total, removed_bad]
+      properties:
+        rule: { type: string }
+        removed_total: { type: integer }
+        removed_bad: { type: integer }
+    SliTierEvaluation:
+      type: object
+      required: [tier_name, short_window_s, long_window_s, good_short, bad_short, total_short, burn_short, good_long, bad_long, total_long, burn_long, threshold, page_decision]
+      properties:
+        tier_name: { type: string }
+        short_window_s: { type: integer }
+        long_window_s: { type: integer }
+        good_short: { type: [integer, "null"] }
+        bad_short: { type: [integer, "null"] }
+        total_short: { type: [integer, "null"] }
+        burn_short: { type: [number, "null"] }
+        good_long: { type: [integer, "null"] }
+        bad_long: { type: [integer, "null"] }
+        total_long: { type: [integer, "null"] }
+        burn_long: { type: [number, "null"] }
+        threshold: { type: number }
+        page_decision: { type: [boolean, "null"] }
+        action: { type: [string, "null"] }
+    SliEvaluation:
+      type: object
+      required: [id, scope, objective, method, window, good, bad, total, unit, coverage, quality, config_version, exclusions, tiers]
+      properties:
+        id: { type: string }
+        scope: { $ref: "#/components/schemas/Scope" }
+        objective: { type: number }
+        method: { type: string, enum: [occurrences, timeslices] }
+        window: { $ref: "#/components/schemas/TimeWindow" }
+        good: { type: [integer, "null"] }
+        bad: { type: [integer, "null"] }
+        total: { type: [integer, "null"] }
+        unit: { type: string }
+        coverage: { type: [number, "null"] }
+        quality: { type: string, enum: [measured, partial, projected, unavailable] }
+        config_version: { type: string }
+        exclusions:
+          type: array
+          items: { $ref: "#/components/schemas/ExclusionSummary" }
+        tiers:
+          type: array
+          items: { $ref: "#/components/schemas/SliTierEvaluation" }
+        budget:
+          oneOf:
+            - $ref: "#/components/schemas/ErrorBudget"
+            - { type: "null" }
+    FieldFinding:
+      type: object
+      required: [entity, field, previous, current, change_ref, evidence_refs]
+      properties:
+        entity: { type: string }
+        field: { type: string }
+        previous: { type: [string, "null"] }
+        current: { type: [string, "null"] }
+        change_ref: { type: string }
+        evidence_refs:
+          type: array
+          items: { type: string }
+    CauseCandidate:
+      type: object
+      required: [id, mechanism, entity, fields, support, against, missing]
+      properties:
+        id: { type: string }
+        mechanism: { type: string }
+        entity: { type: string }
+        field: { type: [string, "null"] }
+        previous: { type: [string, "null"] }
+        current: { type: [string, "null"] }
+        change_ref: { type: [string, "null"] }
+        fields:
+          type: array
+          items: { $ref: "#/components/schemas/FieldFinding" }
+        score: { type: [number, "null"] }
+        support:
+          type: array
+          items: { type: string }
+        against:
+          type: array
+          items: { type: string }
+        missing:
+          type: array
+          items: { type: object }
+    CandidateSet:
+      type: object
+      required: [candidates, ranking_version, ranking_basis]
+      properties:
+        candidates:
+          type: array
+          items: { $ref: "#/components/schemas/CauseCandidate" }
+        ranking_version: { type: string }
+        ranking_basis: { type: string }
+    Attribution:
+      type: object
+      required: [id, decision, ranked_candidates, findings, reason]
+      properties:
+        id: { type: string }
+        decision: { type: string, enum: [proposed, confirmed, abstained] }
+        ranked_candidates: { $ref: "#/components/schemas/CandidateSet" }
+        findings:
+          type: array
+          items: { $ref: "#/components/schemas/FieldFinding" }
+        reason: { type: string }
+        alternative: { type: [string, "null"] }
+        reviewer: { type: [string, "null"] }
+        correction_ref: { type: [string, "null"] }
+    GuardEntry:
+      type: object
+      required: [guard_id, outcome, reason_code, message, evidence_refs]
+      properties:
+        guard_id: { type: string }
+        outcome: { type: string, enum: [pass, hold, refuse] }
+        reason_code: { type: string }
+        message: { type: string }
+        evidence_refs:
+          type: array
+          items: { type: string }
+        required_role: { type: [string, "null"] }
+    GuardTrace:
+      type: object
+      required: [guards, effective_decision]
+      properties:
+        guards:
+          type: array
+          items: { $ref: "#/components/schemas/GuardEntry" }
+        effective_decision: { type: string, enum: [pass, hold, refuse] }
+    PlannedAction:
+      type: object
+      required: [id, ladder_level, operation, target, args, idempotency_class, reversible, undo_description, radius, expected_effect, precondition, requires_approval, evidence_refs, digest]
+      properties:
+        id: { type: string }
+        ladder_level: { type: string, enum: [retry_with_backoff, refresh, circuit_break, fall_back, roll_back, quarantine, escalate] }
+        operation: { type: string }
+        target: { type: string }
+        args: { type: object }
+        idempotency_class: { type: string, enum: [idempotent, non_idempotent, irreversible] }
+        reversible: { type: boolean }
+        undo_description: { type: string }
+        radius: { type: string }
+        expected_effect: { type: string }
+        precondition: { type: string }
+        requires_approval: { type: boolean }
+        evidence_refs:
+          type: array
+          items: { type: string }
+        digest: { type: string }
+        guards:
+          oneOf:
+            - $ref: "#/components/schemas/GuardTrace"
+            - { type: "null" }
+    RecoveryPlan:
+      type: object
+      required: [plan_id, version, incident_id, actions, proposer, policy_version, approval_state]
+      properties:
+        plan_id: { type: string }
+        version: { type: integer }
+        incident_id: { type: string }
+        actions:
+          type: array
+          items: { $ref: "#/components/schemas/PlannedAction" }
+        proposer: { type: string }
+        policy_version: { type: string }
+        approval_state: { type: string, enum: [pending, approved, rejected, edited, expired, not_required] }
+    EffectReceipt:
+      type: object
+      required: [command_id, status, effect_key, target]
+      properties:
+        command_id: { type: string }
+        status: { type: string, enum: [pending, applied, refused, failed, unknown, compensated] }
+        effect_key: { type: string }
+        target: { type: string }
+        before: { type: [object, "null"] }
+        after: { type: [object, "null"] }
+        provider_ref: { type: [string, "null"] }
+        applied_at: { type: [string, "null"] }
+        evidence_refs:
+          type: array
+          items: { type: string }
+    Verification:
+      type: object
+      required: [id, action_ref, cause_removed, symptom_resolved, hold_start, hold_end, coverage, sli_refs, disposition]
+      properties:
+        id: { type: string }
+        action_ref: { type: string }
+        cause_removed: { type: [boolean, "null"] }
+        symptom_resolved: { type: [boolean, "null"] }
+        hold_start: { type: [string, "null"] }
+        hold_end: { type: [string, "null"] }
+        coverage: { type: [number, "null"] }
+        sli_refs:
+          type: array
+          items: { type: string }
+        sync_ref: { type: [string, "null"] }
+        remaining_gap: { type: [string, "null"] }
+        disposition: { type: string, enum: [pass, hold, fail, unknown] }
+    IncidentClosure:
+      type: object
+      required: [verified_ref, actor, at, rationale, config_version]
+      properties:
+        verified_ref: { type: string }
+        actor: { $ref: "#/components/schemas/Actor" }
+        at: { type: string }
+        rationale: { type: string }
+        incident_budget:
+          oneOf:
+            - $ref: "#/components/schemas/ErrorBudget"
+            - { type: "null" }
+        config_version: { type: string }
+    ImpactSummary:
+      type: object
+      required: [observed, potential, users_failed_requests, attempts]
+      properties:
+        observed: { type: string }
+        potential: { type: string }
+        users_failed_requests: { type: [integer, "null"] }
+        merchant_count: { type: [integer, "null"] }
+        attempts: { type: [integer, "null"] }
+        amplification: { type: [number, "null"] }
+    IncidentView:
+      type: object
+      required: [incident_id, run_id, as_of, version, lifecycle, processing, decision, severity, severity_reason, scope, impact, sli_refs, attribution, plans, verification, budget, gaps, degraded_sources, allowed_actions]
+      properties:
+        incident_id: { type: string }
+        run_id: { type: string }
+        as_of: { type: string }
+        version: { type: integer }
+        lifecycle: { type: string, enum: [DETECTED, ATTRIBUTING, ATTRIBUTED, NEEDS_REVIEW, PLANNING, AWAITING_APPROVAL, EXECUTING, VERIFYING, RESOLVED, ESCALATED] }
+        processing: { type: string, enum: [queued, running, degraded, failed, completed] }
+        decision: { type: string, enum: [pending, confirmed, edited, rejected, taken_over] }
+        severity: { type: string, enum: [SEV-1, SEV-2, SEV-3, UNATTRIBUTED] }
+        severity_reason: { type: string }
+        scope: { $ref: "#/components/schemas/Scope" }
+        impact:
+          oneOf:
+            - $ref: "#/components/schemas/ImpactSummary"
+            - { type: "null" }
+        sli_refs:
+          type: array
+          items: { type: string }
+        attribution:
+          oneOf:
+            - $ref: "#/components/schemas/Attribution"
+            - { type: "null" }
+        plans:
+          type: array
+          items: { $ref: "#/components/schemas/RecoveryPlan" }
+        verification:
+          oneOf:
+            - $ref: "#/components/schemas/Verification"
+            - { type: "null" }
+        budget:
+          oneOf:
+            - $ref: "#/components/schemas/ErrorBudget"
+            - { type: "null" }
+        gaps:
+          type: array
+          items: { type: string }
+        degraded_sources:
+          type: array
+          items: { type: string }
+        allowed_actions:
+          type: array
+          items: { type: string }
+    IncidentPage:
+      type: object
+      required: [items, next_cursor]
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/IncidentView" }
+        next_cursor: { type: [string, "null"] }
+    SuppressedObservation:
+      type: object
+      required: [run_id, incident_id, decision, sli, gaps, allowed_actions]
+      properties:
+        run_id: { type: string }
+        incident_id: { type: "null" }
+        decision: { type: string }
+        sli: { $ref: "#/components/schemas/SliEvaluation" }
+        gaps:
+          type: array
+          items: { type: string }
+        allowed_actions:
+          type: array
+          items: { type: string }
+    EventEnvelope:
+      type: object
+      required: [event_id, stream_id, stream_version, event_type, schema_version, occurred_at, recorded_at, actor, entity_id, correlation_id, run_id, payload, evidence_refs]
+      properties:
+        event_id: { type: string }
+        stream_id: { type: string }
+        stream_version: { type: integer }
+        event_type: { type: string }
+        schema_version: { type: integer }
+        occurred_at: { type: string }
+        recorded_at: { type: string }
+        actor: { $ref: "#/components/schemas/Actor" }
+        entity_id: { type: string }
+        correlation_id: { type: string }
+        causation_id: { type: [string, "null"] }
+        run_id: { type: string }
+        payload: { type: object }
+        evidence_refs:
+          type: array
+          items: { type: string }
+    PlatformHealth:
+      type: object
+      required: [status, durable_store, telemetry_mode, kill_switch_enabled, alerts]
+      properties:
+        status: { type: string }
+        durable_store: { type: boolean }
+        telemetry_mode: { type: string }
+        kill_switch_enabled: { type: boolean }
+        alerts:
+          type: array
+          items: { type: object }

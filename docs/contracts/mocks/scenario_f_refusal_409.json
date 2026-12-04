@@ -1,0 +1,32 @@
+{
+  "http_status": 409,
+  "error_body": {
+    "error": "RECENT_HUMAN_CHANGE",
+    "message": "Rollback requires human review.",
+    "detail": "Recent human emergency change; prior incident state retained; no effect applied."
+  },
+  "event": {
+    "event_id": "mock-e-14",
+    "stream_id": "mock-inc-F",
+    "stream_version": 14,
+    "event_type": "action_refused",
+    "schema_version": 1,
+    "occurred_at": "2026-12-02T20:05:00Z",
+    "recorded_at": "2026-12-04T06:12:00Z",
+    "actor": {
+      "subject": "agent-local",
+      "role": "agent"
+    },
+    "entity_id": "mock-action-F",
+    "correlation_id": "mock-cmd-2",
+    "causation_id": "mock-e-13",
+    "run_id": "mock-F",
+    "payload": {
+      "guard": "human_recency",
+      "age_minutes": 22,
+      "prior_state": "AWAITING_APPROVAL",
+      "effect_count": 0
+    },
+    "evidence_refs": ["mock-ev-F-chg"]
+  }
+}
