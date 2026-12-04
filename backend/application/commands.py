@@ -4,12 +4,14 @@ from collections.abc import Callable
 from uuid import uuid4
 
 from backend.adapters.persistence.authorization import MemoryAuthorization, PostgresAuthorization
+from backend.application.learning import record_correction
 from backend.contracts import (
     Actor,
     ActorRole,
     AuditStore,
     AutonomyLevel,
     CommandRequest,
+    Correction,
     EvaluateGuardsFn,
     GuardEntry,
     GuardOutcome,
@@ -55,6 +57,20 @@ class PlatformIncidentCommand:
 
     def incident(self, incident_id: str) -> IncidentView | None:
         return self.store.load_projection(incident_id)
+
+    def correct_review(
+        self, incident_id: str, actor: Actor, expected_version: int, idempotency_key: str,
+        *, before_ref: str, after_ref: str, rationale: str, evidence_refs: tuple[str, ...],
+        supersedes: str | None,
+    ) -> Correction:
+        if actor.subject not in self.trusted_subjects or actor.role not in _SRE:
+            raise PermissionError("Trusted SRE role required for learning corrections")
+        if expected_version < 1 or not idempotency_key.strip() or not rationale.strip():
+            raise ValueError("A current version, idempotency key and rationale are required")
+        return record_correction(
+            self.store, incident_id, actor, expected_version, idempotency_key, before_ref, after_ref,
+            rationale, evidence_refs, supersedes,
+        )
 
     def handle(
         self, command: CommandRequest, actor: Actor,

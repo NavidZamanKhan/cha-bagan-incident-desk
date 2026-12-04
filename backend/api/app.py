@@ -23,6 +23,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.responses import JSONResponse, Response
 
+from backend.adapters.changes.fixture_adapter import FixtureChangeEventAdapter
 from backend.adapters.notification.local import LocalSinkNotification
 from backend.adapters.persistence._postgres import PostgresAuditStore
 from backend.adapters.persistence.authorization import (
@@ -42,6 +43,10 @@ from backend.adapters.telemetry.runtime import (
     current_trace_id,
     current_traceparent,
 )
+from backend.adapters.telemetry.synthetic_generator import (
+    SyntheticValidationError,
+    synthetic_catalog,
+)
 from backend.api.auth import BearerIdentities
 from backend.application.agent_bridge import (
     AgentInvestigationService,
@@ -50,17 +55,21 @@ from backend.application.agent_bridge import (
     build_fixture_queries,
 )
 from backend.application.alerts import AlertPolicy, PlatformAlertService
+from backend.application.analytics import build_incident_analytics
 from backend.application.commands import PlatformIncidentCommand
 from backend.application.intake import (
     ReplayIntake,
     infer_edge_service,
+    latest_sli_summary,
     project_incident,
     run_from_event,
 )
+from backend.application.learning import InvalidCorrection, LearningService, latest_review
 from backend.application.pipeline import PipelineComponents, PipelineOrchestrator, pipeline_progress
 from backend.application.safety_context import build_safety_snapshot, planned_action_from_command
 from backend.application.sli_bridge import build_signals_sli_callables
 from backend.application.slo_config import load_raw_slo_config
+from backend.application.synthetic import SyntheticIncidentService, SyntheticRunRegistry
 from backend.application.verification import HoldPolicy, RecoveryVerificationService
 from backend.contracts import (
     Actor,
@@ -68,9 +77,11 @@ from backend.contracts import (
     AutonomyLevel,
     ClockMode,
     CommandRequest,
+    Correction,
     DataQuality,
     EffectReceipt,
     ErrorCode,
+    EventEnvelope,
     EventType,
     EvidenceKind,
     EvidenceRef,
@@ -85,11 +96,13 @@ from backend.contracts import (
     Notification,
     Outcome,
     Queries,
+    PostIncidentReview,
     ReceiptStatus,
     Run,
     RunContext,
     RunReading,
     RunStatus,
+    SafetySnapshot,
     Scope,
     SliEvaluation,
     SliMethod,
@@ -100,6 +113,12 @@ from backend.contracts import (
     canonical_payload_digest,
 )
 from backend.domain.safety import evaluate_guards
+from backend.intelligence.agent.brief import build_incident_brief
+from backend.intelligence.agent.pir import format_pir_markdown
+from backend.intelligence.agent.recommendations import (
+    build_candidate_actions,
+    format_recommendation_item,
+)
 
 _ROOT = Path(__file__).resolve().parents[2] / "fixtures" / "corrected"
 _INDEX = _ROOT / "index.json"
@@ -109,6 +128,50 @@ class ReplayRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     dataset_ref: str
     reading: RunReading = RunReading.CORRECTED
+
+
+class SyntheticIncidentRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    target_service: str = Field(min_length=1, max_length=128)
+    mechanism: str = Field(min_length=1, max_length=128)
+    request_volume: int
+    failure_rate: float
+    duration_s: int
+    seed: int | None = None
+
+
+class InvestigateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    question: str | None = Field(default=None, max_length=500)
+    focus: Literal["all", "metrics", "logs", "traces", "changes"] = "all"
+
+
+class CorrectionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    before_ref: str = Field(min_length=1, max_length=256)
+    after_ref: str = Field(min_length=1, max_length=256)
+    rationale: str = Field(min_length=1, max_length=2000)
+    evidence_refs: tuple[str, ...] = Field(min_length=1, max_length=100)
+    supersedes: str | None = Field(default=None, min_length=1, max_length=256)
+
+
+class EvaluationLabel(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    cause_key: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    should_abstain: bool | None = None
+
+    @field_validator("should_abstain")
+    @classmethod
+    def valid_label(cls, value: bool | None, info):
+        if value is True and info.data.get("cause_key") is not None:
+            raise ValueError("A case labelled for abstention cannot also name an expected cause")
+        return value
+
+
+class EvaluationDataset(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    dataset_version: str = Field(min_length=1)
+    labels: dict[Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")], EvaluationLabel]
 
 
 class DecisionRequest(BaseModel):
@@ -260,6 +323,11 @@ def create_app(
     app.state.telemetry = configure_telemetry()
     configure_trace_hooks(current_correlation_id, current_trace_id, current_traceparent)
     app.state.audit_store = audit_store
+    label_file = os.getenv("CHA_BAGAN_EVALUATION_LABELS_FILE")
+    evaluation = (EvaluationDataset.model_validate_json(Path(label_file).read_bytes())
+                  if label_file else None)
+    held_out = frozenset(evaluation.labels) if evaluation else frozenset()
+    learning = LearningService(audit_store, audit_store.list_intake_events, held_out)
     app.state.store_mode = "postgres" if backend == "postgres" else "non-durable-memory"
 
     @app.middleware("http")
@@ -300,13 +368,43 @@ def create_app(
     effective_subjects = trusted_subjects | (identities.subjects if identities else frozenset())
     if resolved_agent_runner is not None:
         effective_subjects |= frozenset({"agent-local"})
+    def _resolve_run_payload(
+        run: Run,
+        intake_event: EventEnvelope | None = None,
+    ) -> tuple[dict[str, Any], str, str, str]:
+        if run.adapter_profile == "synthetic-generated":
+            event_obj = intake_event or audit_store.find_run_event(run.id)
+            if event_obj is None:
+                raise HTTPException(404, {
+                    "error": ErrorCode.SOURCE_UNAVAILABLE.value,
+                    "message": "Synthetic run intake event unavailable",
+                    "detail": f"Run {run.id} intake event was not found in AuditStore",
+                })
+            try:
+                telemetry, src_hash = app.state.synthetic_service.resolve_telemetry(run, event_obj)
+            except LookupError as exc:
+                raise HTTPException(404, {
+                    "error": ErrorCode.SOURCE_UNAVAILABLE.value,
+                    "message": "Synthetic run telemetry unavailable",
+                    "detail": str(exc),
+                }) from exc
+            except ValueError as exc:
+                raise HTTPException(409, {
+                    "error": ErrorCode.SOURCE_UNAVAILABLE.value,
+                    "message": "Synthetic telemetry hash mismatch",
+                    "detail": str(exc),
+                }) from exc
+            return telemetry, src_hash, "synthetic_generated", "synthetic-generated"
+        fixture_data, src_hash = _fixture(run.dataset_ref)
+        return fixture_data, src_hash, "fixture", "fixture-corrected"
+
     def snapshot_for_action(command: CommandRequest, actor: Actor):
         events = audit_store.read(command.incident_id or "")
         if not events:
             return None
         try:
             run = run_from_event(events[0])
-            fixture, source_hash = _fixture(run.dataset_ref)
+            fixture, source_hash, _, _ = _resolve_run_payload(run, events[0])
             if source_hash != run.source_hash:
                 return None
             approvals, recent = (
@@ -413,6 +511,16 @@ def create_app(
     if selected_profile not in profiles:
         raise ValueError(f"Unknown pipeline profile: {selected_profile}")
     app.state.pipeline_profile = selected_profile
+    app.state.synthetic_registry = SyntheticRunRegistry()
+    app.state.synthetic_service = SyntheticIncidentService(
+        audit_store,
+        app.state.synthetic_registry,
+        slo_policy=slo_policy,
+        slo_version=slo_version,
+        alert_service=app.state.alert_service,
+        learning=learning,
+        store_mode=app.state.store_mode,
+    )
     app.add_middleware(
         CORSMiddleware,
         allow_origins=("http://localhost:5173", "http://127.0.0.1:5173"),
@@ -456,6 +564,47 @@ def create_app(
             for item in catalog["scenarios"]
         ]}
 
+    @app.get("/api/v1/synthetic/catalog")
+    def get_synthetic_catalog():
+        return synthetic_catalog()
+
+    @app.post(
+        "/api/v1/synthetic/incidents",
+        status_code=202,
+        dependencies=[Depends(HTTPBearer(auto_error=False))],
+        responses={
+            403: {"description": "Trusted actor required"},
+            409: {"description": "Idempotency conflict"},
+            422: {"description": "Invalid synthetic parameters"},
+        },
+    )
+    def generate_synthetic_incident(
+        body: SyntheticIncidentRequest,
+        request: Request,
+        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    ):
+        actor = trusted_actor(request)
+        if idempotency_key is not None and (not idempotency_key.strip() or len(idempotency_key) > 256):
+            return error_response(
+                422,
+                ErrorCode.INVALID_FIELD,
+                "Invalid Idempotency-Key",
+                "Idempotency-Key must be a non-empty string up to 256 characters",
+            )
+        try:
+            return app.state.synthetic_service.generate_incident(
+                body.model_dump(),
+                actor=actor,
+                idempotency_key=idempotency_key,
+            )
+        except SyntheticValidationError as exc:
+            return error_response(
+                422,
+                ErrorCode.INVALID_FIELD,
+                "Invalid synthetic generation parameters",
+                str(exc),
+            )
+
     @app.post("/api/v1/runs", status_code=202)
     def start_run(
         body: ReplayRequest,
@@ -491,7 +640,7 @@ def create_app(
             block = fixture["request_observations"]
             rows = tuple(dict(zip(block["columns"], row, strict=True))
                          for row in block["rows"])
-        orchestrator = PipelineOrchestrator(store, components, slo_policy=slo_policy)
+        orchestrator = PipelineOrchestrator(store, components, slo_policy=slo_policy, learning=learning)
         progress = orchestrator.run(
             persisted, incident_id, source_rows=rows,
         )
@@ -516,6 +665,7 @@ def create_app(
             raise HTTPException(404, "Run not found")
         return {**jsonable_encoder(run_from_event(event)),
                 "incident_id": event.stream_id, "provisional": True,
+                "provenance": event.payload.get("provenance", "fixture"),
                 "pipeline": pipeline_progress(store.read(event.stream_id)),
                 "store_mode": app.state.store_mode}
 
@@ -568,35 +718,191 @@ def create_app(
         ]
         return {"items": jsonable_encoder(items), "next_cursor": None}
 
-    @app.post("/api/v1/incidents/{incident_id}/investigate")
-    def investigate(incident_id: str, store: Store):
+    @app.post(
+        "/api/v1/incidents/{incident_id}/investigate",
+        dependencies=[Depends(HTTPBearer(auto_error=False))],
+        responses={403: {"description": "Trusted operator required"}},
+    )
+    def investigate(
+        incident_id: str,
+        request: Request,
+        store: Store,
+        body: InvestigateRequest | None = None,
+    ):
+        actor = trusted_actor(request)
+        if actor.role not in (
+            ActorRole.SRE_ON_CALL,
+            ActorRole.SRE_LEAD,
+            ActorRole.MESH_OWNER,
+            ActorRole.SERVICE_OWNER,
+            ActorRole.MANAGER,
+        ):
+            raise HTTPException(403, {
+                "error": ErrorCode.FORBIDDEN.value,
+                "message": "Operator role required",
+                "detail": f"Actor role {actor.role.value} cannot invoke AI investigation",
+            })
         events = store.read(incident_id)
         if not events:
             raise HTTPException(404, "Incident not found")
         run = run_from_event(events[0])
-        fixture, source_hash = _fixture(run.dataset_ref)
+        payload, source_hash, provenance, _ = _resolve_run_payload(run, events[0])
         if source_hash != run.source_hash:
             raise HTTPException(409, {"error": ErrorCode.SOURCE_UNAVAILABLE.value,
-                                      "message": "Fixture changed since replay intake",
+                                      "message": "Telemetry source changed since replay intake",
                                       "detail": "Source hash differs from the persisted run"})
-        queries = build_fixture_queries(fixture, run.dataset_ref)
+        base_queries = build_fixture_queries(payload, run.dataset_ref)
+        queries = Queries(
+            metrics=base_queries.metrics,
+            logs=base_queries.logs,
+            traces=base_queries.traces,
+            changes=FixtureChangeEventAdapter.from_fixture_dict(payload),
+        )
+        env_name = "synthetic-generated" if provenance == "synthetic_generated" else "fixture-replay"
         run_context = RunContext(
             run_id=run.id,
-            scope=Scope(environment="fixture-replay"),
+            scope=Scope(environment=env_name, service=events[0].payload.get("service")),
             as_of=run.original_window.end,
             config_version=run.config_version,
             adapter_profile=run.adapter_profile,
             correlation_id=incident_id,
         )
         try:
-            result = app.state.agent_service.investigate(incident_id, run_context, queries)
+            result = app.state.agent_service.investigate(
+                incident_id,
+                run_context,
+                queries,
+                question=body.question if body is not None else None,
+                focus=body.focus if body is not None else "all",
+                requester=actor,
+            )
         except LookupError:
             raise HTTPException(503, {
                 "error": ErrorCode.SOURCE_UNAVAILABLE.value,
                 "message": "AgentLoop unavailable",
                 "detail": "Bounded AgentLoop runner is not configured in this runtime",
             }) from None
-        return jsonable_encoder(result)
+        return jsonable_encoder({**result, "learning_review": latest_review(store.read(incident_id))})
+
+    @app.get("/api/v1/incidents/{incident_id}/brief")
+    def get_incident_brief(incident_id: str, store: Store):
+        events = store.read(incident_id)
+        if not events:
+            raise HTTPException(404, "Incident not found")
+        view = store.load_projection(incident_id)
+        if view is None:
+            raise HTTPException(404, "Incident not found")
+        provenance = str(events[0].payload.get("provenance") or "fixture")
+        return jsonable_encoder(
+            build_incident_brief(
+                view,
+                events,
+                provenance=provenance,
+                sli_summary=latest_sli_summary(events),
+                learning_review=latest_review(events),
+            )
+        )
+
+    @app.get("/api/v1/incidents/{incident_id}/recommendations")
+    def get_incident_recommendations(incident_id: str, store: Store):
+        events = store.read(incident_id)
+        if not events:
+            raise HTTPException(404, "Incident not found")
+        view = store.load_projection(incident_id)
+        if view is None:
+            raise HTTPException(404, "Incident not found")
+        run = run_from_event(events[0])
+        payload, source_hash, provenance, _ = _resolve_run_payload(run, events[0])
+        if source_hash != run.source_hash:
+            raise HTTPException(409, {"error": ErrorCode.SOURCE_UNAVAILABLE.value,
+                                      "message": "Telemetry source changed since replay intake",
+                                      "detail": "Source hash differs from the persisted run"})
+        persisted_refs = tuple(dict.fromkeys(
+            ref for ev in events if ev.run_id == run.id
+            for ref in (*ev.evidence_refs, *(ev.payload.get("evidence_refs") or ()))
+            if isinstance(ref, str) and ref.strip()
+        ))
+        actions = build_candidate_actions(
+            view,
+            payload.get("config_revisions") or (),
+            evidence_refs=persisted_refs,
+        )
+        kill_state = app.state.auth_ledger.get_kill_state()
+        kill_active = bool(kill_state.get("kill_enabled", True))
+        autonomy = app.state.auth_ledger.get_autonomy_level(incident_id)
+        preview_actor = Actor("policy-preview", ActorRole.SRE_ON_CALL)
+        revs = payload.get("config_revisions") or ()
+        items = []
+        for action in actions:
+            rev_sha = action.args.get("revision") or next(
+                (r.get("commit_sha") for r in revs if r.get("object_name") == action.target),
+                None,
+            )
+            cmd = CommandRequest(
+                command_type="open_revert_pr",
+                incident_id=incident_id,
+                run_id=run.id,
+                payload={
+                    "target": action.target,
+                    "target_revision": rev_sha,
+                    "evidence_refs": list(action.evidence_refs),
+                },
+            )
+            snapshot = build_safety_snapshot(
+                cmd, preview_actor, run, events, payload, autonomy, kill_state,
+            )
+            if snapshot is None:
+                snapshot = SafetySnapshot(
+                    incident_id=incident_id,
+                    incident_version=events[-1].stream_version,
+                    target=action.target,
+                    target_revision=str(rev_sha or "unknown"),
+                    controller_state=None,
+                    sync_window=None,
+                    human_change=None,
+                    autonomy_level=autonomy,
+                    kill_switch_active=kill_active,
+                    approval_refs=(),
+                    recent_actions=0,
+                    max_actions_per_hour=3,
+                    evidence_refs=action.evidence_refs,
+                )
+            trace = evaluate_guards(action, snapshot, slo_policy)
+            items.append(
+                format_recommendation_item(
+                    action,
+                    trace,
+                    kill_switch_active=kill_active,
+                    autonomy_level=autonomy,
+                )
+            )
+        return jsonable_encoder({
+            "incident_id": incident_id,
+            "run_id": run.id,
+            "provenance": provenance,
+            "real_remediation_enabled": False,
+            "kill_switch_active": kill_active,
+            "autonomy_level": autonomy.value,
+            "recommendations": items,
+        })
+
+    @app.get("/api/v1/incidents/{incident_id}/analytics")
+    def get_incident_analytics(incident_id: str, store: Store):
+        events = store.read(incident_id)
+        if not events:
+            raise HTTPException(404, "Incident not found")
+        view = store.load_projection(incident_id)
+        if view is None:
+            raise HTTPException(404, "Incident not found")
+        run = run_from_event(events[0])
+        payload, source_hash, provenance, _ = _resolve_run_payload(run, events[0])
+        if source_hash != run.source_hash:
+            raise HTTPException(409, {"error": ErrorCode.SOURCE_UNAVAILABLE.value,
+                                      "message": "Telemetry source changed since replay intake",
+                                      "detail": "Source hash differs from the persisted run"})
+        return jsonable_encoder(
+            build_incident_analytics(view, events, payload, provenance=provenance)
+        )
 
     @app.get("/api/v1/evidence/{ref}")
     def evidence(ref: str, store: Store):
@@ -607,23 +913,23 @@ def create_app(
         if event is None:
             raise HTTPException(404, "Evidence not found")
         run = run_from_event(event)
-        fixture, source_hash = _fixture(run.dataset_ref)
+        payload, source_hash, provenance, adapter_name = _resolve_run_payload(run, event)
         if source_hash != run.source_hash:
             raise HTTPException(409, {"error": ErrorCode.SOURCE_UNAVAILABLE.value,
-                                      "message": "Fixture changed since replay intake",
+                                      "message": "Telemetry source changed since replay intake",
                                       "detail": "Source hash differs from the persisted run"})
-        metric = next((item for item in fixture["metric_series"] if item["id"] == metric_id), None)
+        metric = next((item for item in payload["metric_series"] if item["id"] == metric_id), None)
         if metric is None:
             raise HTTPException(404, "Evidence not found")
         evidence_ref = EvidenceRef(
             id=ref, run_id=run_id, kind=EvidenceKind.METRIC,
             entity_ref=metric["labels"].get("service", metric["name"]),
-            source_ref=f"fixture:{run.dataset_ref}#metric_series/{metric_id}",
-            raw_digest=canonical_payload_digest(metric), adapter="fixture-corrected",
+            source_ref=f"{provenance}:{run.dataset_ref}#metric_series/{metric_id}",
+            raw_digest=canonical_payload_digest(metric), adapter=adapter_name,
             quality=DataQuality.MEASURED,
             window=TimeWindow(metric["window_start"], metric["window_end"]),
         )
-        return {**jsonable_encoder(evidence_ref), "raw": metric, "provenance": "fixture"}
+        return {**jsonable_encoder(evidence_ref), "raw": metric, "provenance": provenance}
 
     def trusted_actor(request: Request) -> Actor:
         actor = actor_provider(request) if actor_provider else None
@@ -643,6 +949,56 @@ def create_app(
     )
     def session(request: Request) -> Actor:
         return trusted_actor(request)
+
+    @app.post("/api/v1/incidents/{incident_id}/corrections", status_code=201,
+              dependencies=[Depends(HTTPBearer(auto_error=False))])
+    def correct_review(
+        incident_id: str, body: CorrectionRequest, request: Request,
+        if_match: int = Header(alias="If-Match", ge=1),
+        idempotency_key: str = Header(alias="Idempotency-Key", min_length=1, max_length=256),
+    ) -> Correction:
+        actor = trusted_actor(request)
+        try:
+            return app.state.command_service.correct_review(
+                incident_id, actor, if_match, idempotency_key, **body.model_dump(),
+            )
+        except PermissionError as exc:
+            raise HTTPException(403, {"error": ErrorCode.FORBIDDEN.value,
+                                      "message": "Correction refused", "detail": str(exc)}) from exc
+        except LookupError as exc:
+            raise HTTPException(404, "Incident not found") from exc
+        except (InvalidCorrection, ValueError) as exc:
+            raise HTTPException(422, str(exc)) from exc
+
+    @app.get("/api/v1/incidents/{incident_id}/learning")
+    def learning_decision(incident_id: str, store: Store):
+        events = store.read(incident_id)
+        if not events:
+            raise HTTPException(404, "Incident not found")
+        return {"incident_id": incident_id, "run_id": events[0].run_id,
+                "incident_version": events[-1].stream_version,
+                "learning_review": latest_review(events)}
+
+    @app.get("/api/v1/incidents/{incident_id}/review")
+    def review(incident_id: str, include_markdown: bool = False):
+        try:
+            pir_doc = learning.review(incident_id)
+        except LookupError as exc:
+            raise HTTPException(404, "Incident not found") from exc
+        if include_markdown:
+            return {**jsonable_encoder(pir_doc), "markdown": format_pir_markdown(pir_doc)}
+        return pir_doc
+
+    @app.get("/api/v1/evaluation")
+    def calibration(dataset_version: str | None = None):
+        version = evaluation.dataset_version if evaluation else None
+        if dataset_version is not None and dataset_version != version:
+            raise HTTPException(404, "Evaluation dataset version unavailable")
+        labels = ({digest: label.model_dump() for digest, label in evaluation.labels.items()}
+                  if evaluation else {})
+        metrics = learning.evaluation(labels)
+        return {"dataset_version": version,
+                "labelled_runs": metrics["total_runs"] - metrics["unlabelled_runs"], "metrics": metrics}
 
     def command_response(outcome: Outcome):
         if outcome.status is not ReceiptStatus.REFUSED:
