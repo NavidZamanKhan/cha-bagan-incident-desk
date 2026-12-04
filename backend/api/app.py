@@ -4,22 +4,30 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+from collections.abc import Mapping
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated
 from uuid import uuid4
 
 import psycopg
-from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, ConfigDict
+from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.responses import JSONResponse
 
-from backend.adapters.persistence._postgres import PostgresAuditStore, _connect, _event_from_json
+from backend.adapters.persistence._postgres import PostgresAuditStore
+from backend.adapters.persistence.memory import MemoryAuditStore
 from backend.application.intake import ReplayIntake, project_incident, run_from_event
+from backend.application.pipeline import PipelineComponents, PipelineOrchestrator, pipeline_progress
 from backend.contracts import (
     ClockMode,
     DataQuality,
+    ErrorCode,
     EvidenceKind,
     EvidenceRef,
     IdempotencyConflictError,
@@ -27,9 +35,11 @@ from backend.contracts import (
     InMemoryLogQuery,
     InMemoryMetricsQuery,
     InMemoryTraceQuery,
+    Queries,
     Run,
     RunReading,
     RunStatus,
+    StaleVersionError,
     TimeWindow,
     canonical_payload_digest,
 )
@@ -60,49 +70,90 @@ def _fixture(dataset_ref: str) -> tuple[dict, str]:
     return json.loads(raw), hashlib.sha256(raw).hexdigest()
 
 
-def _intake_events():
-    with _connect() as conn, conn.cursor() as cur:
-        cur.execute(
-            "SELECT body FROM platform_audit.events "
-            "WHERE body->>'event_type' = %s AND body->'payload'->>'provisional' = 'true' "
-            "ORDER BY body->>'recorded_at' DESC",
-            ("incident_detected",),
-        )
-        return tuple(_event_from_json(row[0]) for row in cur.fetchall())
+def _store(request: Request) -> PostgresAuditStore | MemoryAuditStore:
+    return request.app.state.audit_store
 
 
-def _run_event(run_id: str):
-    with _connect() as conn, conn.cursor() as cur:
-        cur.execute(
-            "SELECT body FROM platform_audit.events WHERE body->>'run_id' = %s "
-            "AND body->'payload'->>'provisional' = 'true' LIMIT 1",
-            (run_id,),
-        )
-        row = cur.fetchone()
-    return _event_from_json(row[0]) if row else None
+Store = Annotated[PostgresAuditStore | MemoryAuditStore, Depends(_store)]
 
 
-def _store() -> PostgresAuditStore:
-    return PostgresAuditStore(project_incident)
+def create_app(pipeline_profiles: Mapping[str, PipelineComponents] | None = None) -> FastAPI:
+    configured_pg = "CHA_BAGAN_PG_PASSWORD_FILE" in os.environ
+    backend = os.getenv("CHA_BAGAN_STORE_BACKEND") or ("postgres" if configured_pg else "memory")
+    if backend not in ("postgres", "memory"):
+        raise ValueError(f"Unknown audit store backend: {backend}")
+    if backend == "postgres" and not configured_pg:
+        raise ValueError("PostgreSQL mode requires CHA_BAGAN_PG_PASSWORD_FILE")
+    audit_store = (PostgresAuditStore(project_incident) if backend == "postgres"
+                   else MemoryAuditStore(project_incident))
 
-
-Store = Annotated[PostgresAuditStore, Depends(_store)]
-
-
-def create_app() -> FastAPI:
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
-        with _connect() as conn, conn.cursor() as cur:
-            cur.execute("SELECT 1 FROM platform_audit.events LIMIT 1")
+        if backend == "postgres":
+            audit_store.check_ready()
         yield
 
     app = FastAPI(title="Cha-Bagan Incident Desk", version="0.1.0", lifespan=lifespan)
+    app.state.audit_store = audit_store
+    app.state.store_mode = "postgres" if backend == "postgres" else "non-durable-memory"
+
+    def error_response(status: int, code: ErrorCode | str, message: str, detail: str):
+        return JSONResponse(status_code=status, content={
+            "error": str(code.value if isinstance(code, ErrorCode) else code),
+            "message": message, "detail": detail,
+        })
+
+    @app.exception_handler(StarletteHTTPException)
+    async def http_error(_request: Request, exc: StarletteHTTPException):
+        if isinstance(exc.detail, dict) and {"error", "message", "detail"} <= exc.detail.keys():
+            return JSONResponse(status_code=exc.status_code, content=exc.detail)
+        code = (ErrorCode.UNKNOWN_ENTITY if exc.status_code == 404 else
+                ErrorCode.INVALID_FIELD if exc.status_code in (400, 422) else
+                ErrorCode.IDEMPOTENCY_CONFLICT if exc.status_code == 409 else
+                ErrorCode.STORE_UNAVAILABLE if exc.status_code == 503 else "HTTP_ERROR")
+        return error_response(exc.status_code, code, str(exc.detail), str(exc.detail))
+
+    @app.exception_handler(RequestValidationError)
+    async def validation_error(_request: Request, exc: RequestValidationError):
+        fields = ", ".join(".".join(map(str, item["loc"])) for item in exc.errors())
+        return error_response(422, ErrorCode.INVALID_FIELD, "Request validation failed", fields)
+
+    @app.exception_handler(IdempotencyConflictError)
+    async def idempotency_error(_request: Request, _exc: IdempotencyConflictError):
+        return error_response(409, ErrorCode.IDEMPOTENCY_CONFLICT,
+                              "Idempotency key conflict", "Key was used with a different payload")
+
+    @app.exception_handler(StaleVersionError)
+    async def stale_error(_request: Request, _exc: StaleVersionError):
+        return error_response(409, ErrorCode.STALE_VERSION,
+                              "Incident version conflict", "Reload the incident and retry")
+
+    @app.exception_handler(psycopg.Error)
+    async def store_error(_request: Request, _exc: psycopg.Error):
+        return error_response(503, ErrorCode.STORE_UNAVAILABLE,
+                              "Audit store unavailable", "PostgreSQL operation failed")
+
+    @app.exception_handler(Exception)
+    async def application_error(_request: Request, _exc: Exception):
+        return error_response(500, "INTERNAL_ERROR",
+                              "Application error", "Unhandled application failure")
     # These shared port doubles are available for integration but never
     # presented as measured telemetry or as a completed investigation.
     app.state.query_doubles = {
         "metrics": InMemoryMetricsQuery(), "logs": InMemoryLogQuery(),
         "traces": InMemoryTraceQuery(), "changes": InMemoryChangeEvent(),
     }
+    doubles = app.state.query_doubles
+    profiles = pipeline_profiles or {
+        "contract_double": PipelineComponents(
+            queries=Queries(doubles["metrics"], doubles["logs"], doubles["traces"],
+                            doubles["changes"]),
+        ),
+    }
+    selected_profile = os.getenv("CHA_BAGAN_PIPELINE_PROFILE", "contract_double")
+    if selected_profile not in profiles:
+        raise ValueError(f"Unknown pipeline profile: {selected_profile}")
+    app.state.pipeline_profile = selected_profile
     app.add_middleware(
         CORSMiddleware,
         allow_origins=("http://localhost:5173", "http://127.0.0.1:5173"),
@@ -117,12 +168,18 @@ def create_app() -> FastAPI:
 
     @app.get("/readyz")
     def readyz():
-        try:
-            with _connect() as conn, conn.cursor() as cur:
-                cur.execute("SELECT 1 FROM platform_audit.events LIMIT 1")
-            return {"status": "ready", "database": "connected", "mode": "provisional-intake"}
-        except (psycopg.Error, OSError, KeyError):
-            raise HTTPException(503, "PostgreSQL audit store unavailable") from None
+        if backend == "postgres":
+            try:
+                audit_store.check_ready()
+            except (psycopg.Error, OSError, KeyError):
+                raise HTTPException(503, {
+                    "error": ErrorCode.STORE_UNAVAILABLE.value,
+                    "message": "Audit store unavailable",
+                    "detail": "Configured PostgreSQL is not ready",
+                }) from None
+            return {"status": "ready", "database": "connected", "mode": "postgres"}
+        return {"status": "ready", "database": "not-configured",
+                "mode": "non-durable-memory"}
 
     @app.get("/api/v1/scenarios")
     def scenarios():
@@ -157,29 +214,38 @@ def create_app() -> FastAPI:
         })
         if len(key) > 256 or not key.strip():
             raise HTTPException(400, "Invalid Idempotency-Key")
-        try:
-            persisted, incident_id, replayed = ReplayIntake(store).start(
-                run, key=key,
-                metric_ids=tuple(item["id"] for item in fixture.get("metric_series", ())),
-            )
-        except IdempotencyConflictError as exc:
-            raise HTTPException(409, str(exc)) from exc
+        persisted, incident_id, replayed = ReplayIntake(store).start(
+            run, key=key,
+            metric_ids=tuple(item["id"] for item in fixture.get("metric_series", ())),
+        )
+        components = profiles[selected_profile]
+        rows = None
+        if components.normalize_requests is not None:
+            block = fixture["request_observations"]
+            rows = tuple(dict(zip(block["columns"], row, strict=True))
+                         for row in block["rows"])
+        progress = PipelineOrchestrator(store, components).run(
+            persisted, incident_id, source_rows=rows,
+        )
         return {**jsonable_encoder(persisted), "incident_id": incident_id,
                 "provisional": True, "replayed": replayed,
-                "detail": "Intake persisted; signal and investigation engines pending"}
+                "detail": "Intake persisted; signal and investigation engines pending",
+                "pipeline": progress, "store_mode": app.state.store_mode}
 
     @app.get("/api/v1/runs/{run_id}")
-    def get_run(run_id: str):
-        event = _run_event(run_id)
+    def get_run(run_id: str, store: Store):
+        event = store.find_run_event(run_id)
         if event is None:
             raise HTTPException(404, "Run not found")
         return {**jsonable_encoder(run_from_event(event)),
-                "incident_id": event.stream_id, "provisional": True}
+                "incident_id": event.stream_id, "provisional": True,
+                "pipeline": pipeline_progress(store.read(event.stream_id)),
+                "store_mode": app.state.store_mode}
 
     @app.get("/api/v1/incidents")
     def incidents(store: Store):
         return {"items": [jsonable_encoder(store.load_projection(event.stream_id))
-                          for event in _intake_events()], "next_cursor": None}
+                          for event in store.list_intake_events()], "next_cursor": None}
 
     @app.get("/api/v1/incidents/{incident_id}")
     def incident(incident_id: str, store: Store):
@@ -196,17 +262,19 @@ def create_app() -> FastAPI:
         return {"items": jsonable_encoder(events), "next_cursor": None}
 
     @app.get("/api/v1/evidence/{ref}")
-    def evidence(ref: str):
+    def evidence(ref: str, store: Store):
         if not ref.startswith("ev-") or "-metric-" not in ref:
             raise HTTPException(404, "Evidence not found")
         run_id, metric_id = ref[3:].rsplit("-metric-", 1)
-        event = _run_event(run_id)
+        event = store.find_run_event(run_id)
         if event is None:
             raise HTTPException(404, "Evidence not found")
         run = run_from_event(event)
         fixture, source_hash = _fixture(run.dataset_ref)
         if source_hash != run.source_hash:
-            raise HTTPException(409, "Fixture changed since replay intake")
+            raise HTTPException(409, {"error": ErrorCode.SOURCE_UNAVAILABLE.value,
+                                      "message": "Fixture changed since replay intake",
+                                      "detail": "Source hash differs from the persisted run"})
         metric = next((item for item in fixture["metric_series"] if item["id"] == metric_id), None)
         if metric is None:
             raise HTTPException(404, "Evidence not found")

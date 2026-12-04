@@ -218,6 +218,30 @@ class PostgresAuditStore(AuditStore):
     def __init__(self, projector: ProjectIncidentFn | None = None) -> None:
         self._projector = projector
 
+    def check_ready(self) -> None:
+        with _connect() as conn, conn.cursor() as cur:
+            cur.execute(f"SELECT 1 FROM {_AUDIT}.events LIMIT 1")
+
+    def list_intake_events(self) -> tuple[EventEnvelope, ...]:
+        with _connect() as conn, conn.cursor() as cur:
+            cur.execute(
+                f"SELECT body FROM {_AUDIT}.events "
+                "WHERE body->>'event_type' = %s AND body->'payload'->>'provisional' = 'true' "
+                "ORDER BY body->>'recorded_at' DESC",
+                ("incident_detected",),
+            )
+            return tuple(_event_from_json(row[0]) for row in cur.fetchall())
+
+    def find_run_event(self, run_id: str) -> EventEnvelope | None:
+        with _connect() as conn, conn.cursor() as cur:
+            cur.execute(
+                f"SELECT body FROM {_AUDIT}.events WHERE body->>'run_id' = %s "
+                "AND body->'payload'->>'provisional' = 'true' LIMIT 1",
+                (run_id,),
+            )
+            row = cur.fetchone()
+        return _event_from_json(row[0]) if row else None
+
     def read(self, stream_id: str, after_version: int = 0) -> tuple[EventEnvelope, ...]:
         with _connect() as conn, conn.cursor() as cur:
             cur.execute(

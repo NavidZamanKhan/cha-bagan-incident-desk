@@ -4,6 +4,8 @@ Base URL: `http://127.0.0.1:8000` (Vite proxy at `http://localhost:5173` already
 
 Local setup after the dedicated PostgreSQL container is running: install `pip install -e '.[dev]'` in `.venv` (the approved shared dependency now includes psycopg 3.3.9), set `CHA_BAGAN_PG_PASSWORD_FILE` to a private password file outside Git, run `python -m backend.adapters.persistence.install`, then `python -m uvicorn backend.api.app:app --host 127.0.0.1 --port 8000`. Never commit or send the password file.
 
+Docker-free development: leave `CHA_BAGAN_PG_PASSWORD_FILE` unset, or explicitly set `CHA_BAGAN_STORE_BACKEND=memory`, then start the same API command. `/readyz` reports `mode:"non-durable-memory"`; state disappears on process exit. When PostgreSQL is configured, failures return `503 STORE_UNAVAILABLE` and never switch to memory. All HTTP errors use `{ "error", "message", "detail" }`.
+
 ## Start corrected Scenario A
 
 `POST /api/v1/runs`, `Content-Type: application/json`, optional `Idempotency-Key: demo-A-1`:

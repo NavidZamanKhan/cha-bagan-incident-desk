@@ -25,12 +25,16 @@ def test_replay_intake_and_read_routes():
         assert replayed.status_code == 202
         assert replayed.json()["id"] == run["id"]
         assert replayed.json()["replayed"] is True
+        assert replayed.json()["pipeline"]["termination_reason"] == "NORMALIZED_REQUESTS_UNAVAILABLE"
         conflict = client.post(
             "/api/v1/runs", headers={"Idempotency-Key": key},
             json={"dataset_ref": "corrected/scenario-B.compact.json"},
         )
         assert conflict.status_code == 409
-        assert client.get(f"/api/v1/runs/{run['id']}").json()["incident_id"] == run["incident_id"]
+        loaded = client.get(f"/api/v1/runs/{run['id']}").json()
+        assert loaded["incident_id"] == run["incident_id"]
+        assert loaded["pipeline"]["stages"][0]["status"] == "complete"
+        assert loaded["pipeline"]["stages"][5]["status"] == "blocked"
         incident = client.get(f"/api/v1/incidents/{run['incident_id']}").json()
         assert incident["severity"] == "UNATTRIBUTED"
         assert incident["allowed_actions"] == []
@@ -38,8 +42,11 @@ def test_replay_intake_and_read_routes():
         assert any(item["incident_id"] == run["incident_id"]
                    for item in client.get("/api/v1/incidents").json()["items"])
         events = client.get(f"/api/v1/history/{run['incident_id']}").json()["items"]
-        assert len(events) == 1
+        assert len(events) == 3
         assert events[0]["payload"]["provisional"] is True
+        assert events[1]["payload"]["stage"] == "collect"
+        assert events[1]["payload"]["source"] == "fixture"
+        assert events[2]["payload"]["stage_status"] == "stopped"
         ref = events[0]["evidence_refs"][0]
         evidence = client.get(f"/api/v1/evidence/{ref}")
         assert evidence.status_code == 200
@@ -48,13 +55,15 @@ def test_replay_intake_and_read_routes():
         assert client.post(f"/api/v1/incidents/{run['incident_id']}/actions", json={}).status_code == 404
         with _connect() as conn, conn.cursor() as cur:
             cur.execute("SELECT count(*) FROM platform_audit.events WHERE stream_id = %s", (run["incident_id"],))
-            assert cur.fetchone()[0] == 1
+            assert cur.fetchone()[0] == 3
     finally:
         with _connect() as conn, conn.cursor() as cur:
             cur.execute("DELETE FROM platform_audit.command_attempts WHERE scope_key = 'replay-intake' AND idempotency_key = %s", (key,))
             cur.execute("DELETE FROM platform_audit.reservations WHERE scope_key = 'replay-intake' AND idempotency_key = %s RETURNING commit_stream_id", (key,))
             row = cur.fetchone()
             if row and row[0]:
+                cur.execute("DELETE FROM platform_audit.command_attempts WHERE scope_key = %s", (f"pipeline:{row[0]}",))
+                cur.execute("DELETE FROM platform_audit.reservations WHERE scope_key = %s", (f"pipeline:{row[0]}",))
                 cur.execute("DELETE FROM platform_audit.events WHERE stream_id = %s", (row[0],))
                 cur.execute("DELETE FROM platform_audit.streams WHERE stream_id = %s", (row[0],))
 
@@ -77,6 +86,6 @@ def test_readiness_fails_closed_when_database_unavailable(monkeypatch):
     def unavailable():
         raise psycopg.OperationalError("unavailable")
 
-    monkeypatch.setattr("backend.api.app._connect", unavailable)
+    monkeypatch.setattr(app.state.audit_store, "check_ready", unavailable)
     response = TestClient(app).get("/readyz")
     assert response.status_code == 503
