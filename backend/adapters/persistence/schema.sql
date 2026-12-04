@@ -169,3 +169,45 @@ CREATE TABLE IF NOT EXISTS platform_audit.worker_heartbeats (
     failed_count bigint NOT NULL DEFAULT 0 CHECK (failed_count >= 0),
     last_error text
 );
+
+-- Step 11 durable remediation Saga and step receipts.
+CREATE TABLE IF NOT EXISTS platform_audit.sagas (
+    saga_id text PRIMARY KEY,
+    incident_id text NOT NULL,
+    run_id text NOT NULL,
+    action_digest text NOT NULL,
+    execution_mode text NOT NULL CHECK (execution_mode IN ('simulated', 'gitops_test')),
+    status text NOT NULL CHECK (
+        status IN ('running', 'waiting_approval', 'waiting_checks', 'waiting_sync',
+                   'verifying', 'completed', 'compensating', 'compensated',
+                   'compensation_pending', 'escalated', 'failed')
+    ),
+    current_step text NOT NULL DEFAULT 'preview',
+    kill_version bigint NOT NULL DEFAULT 0,
+    last_fence bigint NOT NULL DEFAULT 0,
+    cause_removed boolean,
+    deployment_synced boolean,
+    symptom_resolved boolean,
+    failure_reason text,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS platform_audit.saga_steps (
+    saga_id text NOT NULL REFERENCES platform_audit.sagas(saga_id) ON DELETE CASCADE,
+    step_index integer NOT NULL CHECK (step_index >= 0),
+    step_name text NOT NULL,
+    effect_key text NOT NULL UNIQUE,
+    status text NOT NULL CHECK (
+        status IN ('pending', 'admitted', 'completed', 'pending_external', 'failed',
+                   'ambiguous', 'compensating', 'compensated', 'compensation_pending',
+                   'escalated')
+    ),
+    provider_ref text,
+    receipt_json jsonb,
+    failure_reason text,
+    fence bigint NOT NULL DEFAULT 0,
+    attempts integer NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+    updated_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (saga_id, step_index)
+);
