@@ -1,0 +1,100 @@
+"""Trusted command gate; deterministic safety policy is injected, never recreated here."""
+
+from collections.abc import Callable
+from uuid import uuid4
+
+from backend.adapters.persistence.authorization import MemoryAuthorization, PostgresAuthorization
+from backend.contracts import (
+    Actor,
+    ActorRole,
+    AuditStore,
+    AutonomyLevel,
+    CommandRequest,
+    EvaluateGuardsFn,
+    GuardTrace,
+    IncidentView,
+    Outcome,
+    PlannedAction,
+    ReceiptStatus,
+    SafetySnapshot,
+)
+
+_HUMAN = {ActorRole.SRE_ON_CALL, ActorRole.SRE_LEAD, ActorRole.MESH_OWNER,
+          ActorRole.SERVICE_OWNER}
+
+
+class PlatformIncidentCommand:
+    """Sole Step 8 mutation entry; no external remediation provider is held."""
+
+    def __init__(
+        self, store: AuditStore, ledger: PostgresAuthorization | MemoryAuthorization,
+        trusted_subjects: frozenset[str],
+        evaluate_guards: EvaluateGuardsFn | None = None,
+        snapshot_provider: Callable[[CommandRequest, Actor], SafetySnapshot | None] | None = None,
+        action_provider: Callable[[CommandRequest], PlannedAction | None] | None = None,
+        authoritative_guard: bool = False,
+        max_actions_per_hour: int = 0,
+    ) -> None:
+        self.store = store
+        self.ledger = ledger
+        self.trusted_subjects = trusted_subjects
+        self.evaluate_guards = evaluate_guards
+        self.snapshot_provider = snapshot_provider
+        self.action_provider = action_provider
+        self.authoritative_guard = authoritative_guard
+        self.max_actions_per_hour = max_actions_per_hour
+
+    def incident(self, incident_id: str) -> IncidentView | None:
+        return self.store.load_projection(incident_id)
+
+    def handle(
+        self, command: CommandRequest, actor: Actor,
+        expected_version: int | None, idempotency_key: str,
+    ) -> Outcome:
+        if not isinstance(actor, Actor) or actor.subject not in self.trusted_subjects:
+            return Outcome(f"cmd-{uuid4()}", ReceiptStatus.REFUSED,
+                           error="FORBIDDEN", detail="Trusted session actor required")
+        if actor.role not in _HUMAN:
+            return Outcome(f"cmd-{uuid4()}", ReceiptStatus.REFUSED,
+                           error="FORBIDDEN", detail="Human operational role required")
+        if expected_version is None or expected_version < 0 or not idempotency_key:
+            return Outcome(f"cmd-{uuid4()}", ReceiptStatus.REFUSED,
+                           error="INVALID_FIELD", detail="Version and key required")
+        kind = command.command_type
+        if kind == "kill":
+            if "enabled" not in command.payload:
+                return Outcome(f"cmd-{uuid4()}", ReceiptStatus.REFUSED, error="INVALID_FIELD")
+            return self.ledger.kill(actor, bool(command.payload["enabled"]),
+                                    expected_version, idempotency_key,
+                                    command.payload.get("rationale", ""))
+        if kind == "decision":
+            if command.payload.get("decision") not in {"approve", "reject", "edit", "correct"}:
+                return Outcome(f"cmd-{uuid4()}", ReceiptStatus.REFUSED, error="INVALID_FIELD")
+            if not command.payload.get("action_digest") or not command.payload.get("plan_version"):
+                return Outcome(f"cmd-{uuid4()}", ReceiptStatus.REFUSED, error="INVALID_FIELD")
+            return self.ledger.decision(command, actor, expected_version, idempotency_key)
+        if kind == "control":
+            try:
+                AutonomyLevel(command.payload["level"])
+            except (KeyError, ValueError):
+                return Outcome(f"cmd-{uuid4()}", ReceiptStatus.REFUSED, error="INVALID_FIELD")
+            return self.ledger.control(command, actor, expected_version, idempotency_key)
+        if kind == "transition":
+            return self.ledger.transition(command, actor, expected_version, idempotency_key)
+        if kind == "reserve_action":
+            guard: GuardTrace | None = None
+            snapshot: SafetySnapshot | None = None
+            authoritative = False
+            if (self.authoritative_guard and self.evaluate_guards
+                    and self.snapshot_provider and self.action_provider):
+                snapshot = self.snapshot_provider(command, actor)
+                action = self.action_provider(command)
+                if snapshot is not None and action is not None:
+                    guard = self.evaluate_guards(action, snapshot, {})
+                    authoritative = not bool(getattr(guard, "simulated", False))
+            return self.ledger.reserve(
+                command, actor, expected_version, idempotency_key, guard,
+                authoritative, self.max_actions_per_hour, snapshot,
+            )
+        return Outcome(f"cmd-{uuid4()}", ReceiptStatus.REFUSED,
+                       error="INVALID_FIELD", detail="Unknown command")
