@@ -3,7 +3,7 @@
 from dataclasses import dataclass, field
 from enum import Enum
 
-from backend.contracts import AutonomyLevel, RunContext, TrajectoryStep
+from backend.contracts import AutonomyLevel, HumanDecision, RunContext, TrajectoryStep
 
 
 class ToolCategory(str, Enum):
@@ -27,6 +27,58 @@ class AgentStopReason(str, Enum):
     MALFORMED_MODEL_OUTPUT = "malformed_model_output"
     INVALID_CONFIG = "invalid_config"
     ESCALATION_REQUIRED = "escalation_required"
+
+
+@dataclass(frozen=True)
+class WriteExecutionPolicy:
+    """Single authoritative agent-side write-enablement policy (real remediation locked off)."""
+
+    allow_write_dispatch: bool = False
+    allow_real_remediation: bool = False
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.allow_write_dispatch, bool):
+            raise ValueError("allow_write_dispatch must be a boolean.")
+        if not isinstance(self.allow_real_remediation, bool):
+            raise ValueError("allow_real_remediation must be a boolean.")
+        if self.allow_real_remediation:
+            raise ValueError(
+                "Real external remediation is disabled and cannot be enabled by agent policy."
+            )
+
+
+@dataclass(frozen=True)
+class ApprovalCheckpoint:
+    """Trusted backend-sourced human approval state bound to an exact action and policy version."""
+
+    plan_version: int | None = None
+    action_digest: str | None = None
+    operation: str | None = None
+    target: str | None = None
+    policy_version: str | None = None
+    kill_version: int | None = None
+    requested_at: str | None = None
+    decision: HumanDecision | None = None
+    trusted_backend_source: str | None = None
+    consumed_digests: frozenset[str] = frozenset()
+    operator_taken_over: bool = False
+
+    def __post_init__(self) -> None:
+        if self.plan_version is not None and (
+            isinstance(self.plan_version, bool)
+            or not isinstance(self.plan_version, int)
+            or self.plan_version <= 0
+        ):
+            raise ValueError("ApprovalCheckpoint.plan_version must be a positive integer.")
+        if self.kill_version is not None and (
+            isinstance(self.kill_version, bool)
+            or not isinstance(self.kill_version, int)
+            or self.kill_version < 0
+        ):
+            raise ValueError("ApprovalCheckpoint.kill_version must be a non-negative integer.")
+        if not isinstance(self.operator_taken_over, bool):
+            raise ValueError("ApprovalCheckpoint.operator_taken_over must be a boolean.")
+        object.__setattr__(self, "consumed_digests", frozenset(self.consumed_digests))
 
 
 @dataclass(frozen=True)

@@ -329,7 +329,7 @@ class PostgresAuthorization:
             cur.execute(
                 "SELECT body->>'event_type' FROM platform_audit.events "
                 "WHERE stream_id = %s AND body->>'event_type' IN "
-                "('recovery_verified', 'verification_failed') "
+                "('recovery_verified', 'verification_failed', 'incident_reopened') "
                 "ORDER BY stream_version DESC LIMIT 1",
                 (incident_id,),
             )
@@ -338,6 +338,11 @@ class PostgresAuthorization:
                 return "VERIFICATION_REQUIRED"
             if not str(payload.get("rationale", "")).strip():
                 return "VERIFICATION_REQUIRED"
+        if (
+            (source is LifecycleState.RESOLVED and destination is LifecycleState.ATTRIBUTING)
+            or (source is LifecycleState.ESCALATED and destination is LifecycleState.PLANNING)
+        ) and not str(payload.get("rationale", "")).strip():
+            return "INVALID_FIELD"
         return None
 
     def transition(self, command: CommandRequest, actor: Actor, expected_version: int,
@@ -442,7 +447,11 @@ class PostgresAuthorization:
                 level is AutonomyLevel.L3 and not l3_allowlisted
             ):
                 reason = "AUTONOMY_LEVEL"
-            elif not authoritative_guard or guard is None or guard.effective_decision is not GuardOutcome.PASS:
+            elif guard is not None and guard.effective_decision is GuardOutcome.HOLD:
+                reason = "SAFETY_HOLD"
+            elif guard is not None and guard.effective_decision is GuardOutcome.REFUSE:
+                reason = "SAFETY_REFUSED"
+            elif not authoritative_guard or guard is None:
                 reason = "SAFETY_GUARD_UNAVAILABLE"
             elif snapshot is None or snapshot.incident_version != row[0] or (
                 snapshot.kill_version != kill_version or
@@ -491,7 +500,9 @@ class PostgresAuthorization:
                         (incident_id, idempotency_key, digest, status, reason))
             if reason is not None:
                 self._audit_refusal(cur, incident_id, "reserve_action", actor,
-                                    idempotency_key, reason, "External remediation remains disabled")
+                                    idempotency_key, reason,
+                                    str([g.reason_code for g in guard.guards]) if guard
+                                    else "Guard unavailable")
             run_id = self._resolve_run_id(cur, incident_id, command.run_id)
             version, event_id = self._append_with_id(
                 cur, incident_id, run_id, actor,
@@ -499,6 +510,7 @@ class PostgresAuthorization:
                 {"reason": reason, "effect_reserved": not bool(reason),
                  "kill_version": kill_version,
                  "action_digest": digest, "effect_key": effect_key,
+                 "guard_trace": asdict(guard) if guard else None,
                  "execution_mode": "simulated", "external_execution": False},
             )
             if reason is None:
@@ -810,6 +822,28 @@ class PostgresAuthorization:
         with _connect() as conn, conn.cursor() as cur:
             return self._autonomy_level(cur, incident_id)
 
+    def safety_evidence(self, incident_id: str, action_digest: str,
+                        plan_version: int | None) -> tuple[tuple[str, ...], int]:
+        """Read current approval and action count; reserve rechecks both under locks."""
+        with _connect() as conn, conn.cursor() as cur:
+            cur.execute("SELECT actor_subject, plan_version, approved_incident_version "
+                        "FROM platform_audit.safety_decisions WHERE incident_id = %s "
+                        "AND action_digest = %s AND decision = 'approve' "
+                        "AND (expires_at IS NULL OR expires_at > now())",
+                        (incident_id, action_digest))
+            approval = cur.fetchone()
+            refs: tuple[str, ...] = ()
+            if approval and (plan_version is None or int(approval[1]) == plan_version):
+                cur.execute("SELECT count(*) FROM platform_audit.events "
+                            "WHERE stream_id = %s AND stream_version > %s "
+                            "AND body->>'event_type' = ANY(%s)",
+                            (incident_id, approval[2], _APPROVAL_INVALIDATING_EVENTS))
+                if cur.fetchone()[0] == 0:
+                    refs = (f"approval:{incident_id}:{action_digest}:{approval[0]}",)
+            cur.execute("SELECT count(*) FROM platform_audit.action_admissions "
+                        "WHERE status = 'reserved' AND admitted_at > now() - interval '1 hour'")
+            return refs, int(cur.fetchone()[0])
+
     def record_proposal(
         self, command: CommandRequest, actor: Actor,
         expected_version: int | None, idempotency_key: str,
@@ -899,6 +933,222 @@ class PostgresAuthorization:
                                    EventType.AGENT_STEP_RECORDED, payload)
             self._remember(cur, scope, idempotency_key, digest, version)
             return Outcome(f"cmd-{uuid4()}", ReceiptStatus.APPLIED, version=version)
+
+    def record_verification(
+        self, command: CommandRequest, actor: Actor,
+        expected_version: int | None, idempotency_key: str,
+    ) -> Outcome:
+        """Persist independent verification record and canonical audit event."""
+        incident_id = command.incident_id or ""
+        payload = dict(command.payload)
+        v_data = dict(payload.get("verification") or {})
+        vid = str(v_data.get("id") or f"ver-{uuid4()}")
+        disposition = str(v_data.get("disposition", "unknown")).lower()
+        cause_removed = v_data.get("cause_removed")
+        symptom_resolved = v_data.get("symptom_resolved")
+        deployment_synced = payload.get("deployment_synced")
+
+        # Scenario M & premature-pass safeguard: never persist 'pass' unless both
+        # cause_removed and symptom_resolved are explicitly True and sync is not False.
+        if disposition == "pass" and (
+            cause_removed is not True
+            or symptom_resolved is not True
+            or deployment_synced is False
+        ):
+            return Outcome(
+                f"cmd-{uuid4()}", ReceiptStatus.REFUSED,
+                error="VERIFICATION_REQUIRED",
+                detail="Passing verification requires cause_removed=True, symptom_resolved=True, and non-failed sync",
+            )
+
+        with _connect() as conn, conn.cursor() as cur:
+            cur.execute("SELECT version FROM platform_audit.safety_control WHERE id = true FOR UPDATE")
+            scope = f"verification:{incident_id}"
+            digest = canonical_payload_digest(payload)
+            prior = self._prior(cur, scope, idempotency_key, digest)
+            if prior is not None:
+                return prior
+            cur.execute("SELECT version FROM platform_audit.streams WHERE stream_id = %s FOR UPDATE",
+                        (incident_id,))
+            row = cur.fetchone()
+            if row is None:
+                self._audit_refusal(cur, incident_id, "record_verification", actor,
+                                    idempotency_key, "UNKNOWN_ENTITY", "Incident not found")
+                return Outcome(f"cmd-{uuid4()}", ReceiptStatus.REFUSED,
+                               error="UNKNOWN_ENTITY", detail="Incident not found")
+            if expected_version is not None and row[0] != expected_version:
+                self._audit_refusal(cur, incident_id, "record_verification", actor,
+                                    idempotency_key, "STALE_VERSION", "Incident version changed")
+                return Outcome(f"cmd-{uuid4()}", ReceiptStatus.REFUSED,
+                               error="STALE_VERSION", detail="Incident version changed")
+
+            run_id = self._resolve_run_id(cur, incident_id, command.run_id)
+            ev_type = (
+                EventType.RECOVERY_VERIFIED if disposition == "pass"
+                else EventType.VERIFICATION_FAILED if disposition == "fail"
+                else EventType.STAGE_STOPPED
+            )
+            v_data["id"] = vid
+            v_data["disposition"] = disposition
+            version = self._append(cur, incident_id, run_id, actor, ev_type, {
+                "verification": v_data,
+                "deployment_synced": deployment_synced,
+                "policy_version": str(payload.get("policy_version", "v0.1")),
+            })
+            cur.execute(
+                "INSERT INTO platform_audit.verifications "
+                "(verification_id, incident_id, run_id, stream_version, action_ref, sync_ref, "
+                "cause_removed, deployment_synced, symptom_resolved, hold_start, hold_end, "
+                "coverage, sli_refs, disposition, remaining_gap, policy_version) "
+                "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+                (
+                    vid, incident_id, run_id, version,
+                    str(v_data.get("action_ref", "")),
+                    v_data.get("sync_ref"),
+                    cause_removed, deployment_synced, symptom_resolved,
+                    v_data.get("hold_start"), v_data.get("hold_end"),
+                    v_data.get("coverage"),
+                    Jsonb(list(v_data.get("sli_refs") or [])),
+                    disposition, v_data.get("remaining_gap"),
+                    str(payload.get("policy_version", "v0.1")),
+                ),
+            )
+            self._remember(cur, scope, idempotency_key, digest, version)
+            return Outcome(f"cmd-{uuid4()}", ReceiptStatus.APPLIED, version=version)
+
+    def close_incident(
+        self, command: CommandRequest, actor: Actor,
+        expected_version: int, idempotency_key: str,
+    ) -> Outcome:
+        """Close an incident only from VERIFYING with a current passing verification and human rationale."""
+        incident_id = command.incident_id or ""
+        payload = dict(command.payload)
+        verified_ref = str(payload.get("verified_ref") or "").strip()
+        rationale = str(payload.get("rationale") or "").strip()
+        config_version = str(payload.get("config_version") or "").strip()
+        if not verified_ref or not rationale or not config_version:
+            return Outcome(f"cmd-{uuid4()}", ReceiptStatus.REFUSED,
+                           error="INVALID_FIELD",
+                           detail="verified_ref, rationale, and config_version are required")
+
+        with _connect() as conn, conn.cursor() as cur:
+            cur.execute("SELECT version FROM platform_audit.safety_control WHERE id = true FOR UPDATE")
+            scope = f"closure:{incident_id}"
+            digest = canonical_payload_digest(payload)
+            prior = self._prior(cur, scope, idempotency_key, digest)
+            if prior is not None:
+                return prior
+            cur.execute("SELECT version FROM platform_audit.streams WHERE stream_id = %s FOR UPDATE",
+                        (incident_id,))
+            row = cur.fetchone()
+            if row is None:
+                self._audit_refusal(cur, incident_id, "close_incident", actor,
+                                    idempotency_key, "UNKNOWN_ENTITY", "Incident not found")
+                return Outcome(f"cmd-{uuid4()}", ReceiptStatus.REFUSED,
+                               error="UNKNOWN_ENTITY", detail="Incident not found")
+            if row[0] != expected_version:
+                self._audit_refusal(cur, incident_id, "close_incident", actor,
+                                    idempotency_key, "STALE_VERSION", "Incident version changed")
+                return Outcome(f"cmd-{uuid4()}", ReceiptStatus.REFUSED,
+                               error="STALE_VERSION", detail="Incident version changed")
+
+            run_id = self._resolve_run_id(cur, incident_id, command.run_id)
+            cur.execute("SELECT body->'payload'->>'lifecycle' FROM platform_audit.events "
+                        "WHERE stream_id = %s AND body->'payload' ? 'lifecycle' "
+                        "ORDER BY stream_version DESC LIMIT 1", (incident_id,))
+            prev_lc = cur.fetchone()
+            source_lc = LifecycleState(prev_lc[0]) if prev_lc else LifecycleState.DETECTED
+            if not is_legal_transition(source_lc, LifecycleState.RESOLVED):
+                self._audit_refusal(cur, incident_id, "close_incident", actor,
+                                    idempotency_key, "INVALID_TRANSITION",
+                                    f"Cannot close from {source_lc.value}")
+                v_ref = self._append(cur, incident_id, run_id, actor, EventType.ACTION_REFUSED,
+                                     {"reason": "INVALID_TRANSITION", "from": source_lc.value,
+                                      "to": LifecycleState.RESOLVED.value})
+                return Outcome(f"cmd-{uuid4()}", ReceiptStatus.REFUSED,
+                               error="INVALID_TRANSITION", version=v_ref,
+                               detail=f"Incident must be in VERIFYING to close (got {source_lc.value})")
+
+            cur.execute(
+                "SELECT stream_version, cause_removed, deployment_synced, symptom_resolved, disposition "
+                "FROM platform_audit.verifications "
+                "WHERE verification_id = %s AND incident_id = %s",
+                (verified_ref, incident_id),
+            )
+            ver_row = cur.fetchone()
+            if (ver_row is None or ver_row[4] != "pass" or ver_row[1] is not True
+                    or ver_row[3] is not True or ver_row[2] is False):
+                self._audit_refusal(cur, incident_id, "close_incident", actor,
+                                    idempotency_key, "VERIFICATION_REQUIRED",
+                                    "Referenced verification is missing or did not pass")
+                v_ref = self._append(cur, incident_id, run_id, actor, EventType.ACTION_REFUSED,
+                                     {"reason": "VERIFICATION_REQUIRED", "verified_ref": verified_ref})
+                return Outcome(f"cmd-{uuid4()}", ReceiptStatus.REFUSED,
+                               error="VERIFICATION_REQUIRED", version=v_ref,
+                               detail="Passing cause+symptom verification is required before closure")
+
+            ver_stream_version = int(ver_row[0])
+            cur.execute(
+                "SELECT 1 FROM platform_audit.events "
+                "WHERE stream_id = %s AND stream_version > %s "
+                "AND body->>'event_type' IN ('verification_failed', 'incident_reopened', "
+                "'plan_proposed', 'plan_edited', 'attribution_corrected') LIMIT 1",
+                (incident_id, ver_stream_version),
+            )
+            if cur.fetchone() is not None:
+                self._audit_refusal(cur, incident_id, "close_incident", actor,
+                                    idempotency_key, "VERIFICATION_REQUIRED",
+                                    "Verification superseded by subsequent failure, reopen, or plan change")
+                v_ref = self._append(cur, incident_id, run_id, actor, EventType.ACTION_REFUSED,
+                                     {"reason": "VERIFICATION_REQUIRED", "verified_ref": verified_ref})
+                return Outcome(f"cmd-{uuid4()}", ReceiptStatus.REFUSED,
+                               error="VERIFICATION_REQUIRED", version=v_ref,
+                               detail="Verification is stale after subsequent regression or reopen")
+
+            closed_at = datetime.now(UTC).isoformat()
+            closure_id = f"cls-{uuid4()}"
+            budget_json = payload.get("incident_budget")
+            version = self._append(cur, incident_id, run_id, actor, EventType.INCIDENT_RESOLVED, {
+                "lifecycle": LifecycleState.RESOLVED.value,
+                "closure_id": closure_id,
+                "verified_ref": verified_ref,
+                "rationale": rationale,
+                "config_version": config_version,
+                "incident_budget": budget_json,
+                "closed_at": closed_at,
+                "expected_version": expected_version,
+            })
+            cur.execute(
+                "INSERT INTO platform_audit.incident_closures "
+                "(closure_id, incident_id, verified_ref, stream_version, actor_subject, "
+                "actor_role, rationale, config_version, incident_budget, closed_at) "
+                "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+                (closure_id, incident_id, verified_ref, version, actor.subject,
+                 actor.role.value, rationale, config_version,
+                 Jsonb(budget_json) if budget_json is not None else None, closed_at),
+            )
+            self._remember(cur, scope, idempotency_key, digest, version)
+            return Outcome(f"cmd-{uuid4()}", ReceiptStatus.APPLIED, version=version,
+                           detail=closed_at)
+
+    def list_closures(self, incident_id: str) -> list[dict[str, Any]]:
+        with _connect() as conn, conn.cursor() as cur:
+            cur.execute(
+                "SELECT closure_id, verified_ref, stream_version, actor_subject, actor_role, "
+                "rationale, config_version, incident_budget, closed_at "
+                "FROM platform_audit.incident_closures "
+                "WHERE incident_id = %s ORDER BY stream_version ASC",
+                (incident_id,),
+            )
+            return [
+                {
+                    "closure_id": r[0], "verified_ref": r[1], "stream_version": int(r[2]),
+                    "actor": {"subject": r[3], "role": r[4]}, "rationale": r[5],
+                    "config_version": r[6], "incident_budget": r[7],
+                    "at": r[8].astimezone(UTC).isoformat() if hasattr(r[8], "astimezone") else str(r[8]),
+                }
+                for r in cur.fetchall()
+            ]
 
 
 class MemoryAuthorization:
@@ -1043,3 +1293,55 @@ class MemoryAuthorization:
                 snapshot: SafetySnapshot | None = None) -> Outcome:
         return Outcome(f"cmd-{uuid4()}", ReceiptStatus.REFUSED,
                        error="NON_DURABLE_MODE", detail="Real effects are disabled in memory mode")
+
+    def record_verification(
+        self, command: CommandRequest, actor: Actor,
+        expected_version: int | None, idempotency_key: str,
+    ) -> Outcome:
+        incident_id = command.incident_id or ""
+        payload = dict(command.payload)
+        v_data = dict(payload.get("verification") or {})
+        disposition = str(v_data.get("disposition", "unknown")).lower()
+        if disposition == "pass" and (
+            v_data.get("cause_removed") is not True
+            or v_data.get("symptom_resolved") is not True
+            or payload.get("deployment_synced") is False
+        ):
+            return Outcome(f"cmd-{uuid4()}", ReceiptStatus.REFUSED, error="VERIFICATION_REQUIRED")
+        if self._store is None:
+            return Outcome(f"cmd-{uuid4()}", ReceiptStatus.REFUSED, error="NON_DURABLE_MODE")
+        with self._lock:
+            scope = f"verification:{incident_id}"
+            digest = canonical_payload_digest(payload)
+            prior = self._proposal_keys.get((scope, idempotency_key))
+            if prior is not None:
+                if prior[0] != digest:
+                    return Outcome(f"cmd-{uuid4()}", ReceiptStatus.REFUSED,
+                                   error="IDEMPOTENCY_CONFLICT", replayed=True)
+                return Outcome(f"cmd-{uuid4()}", ReceiptStatus.APPLIED,
+                               version=prior[1], replayed=True)
+            events = self._store.read(incident_id)
+            if not events:
+                return Outcome(f"cmd-{uuid4()}", ReceiptStatus.REFUSED, error="UNKNOWN_ENTITY")
+            cur_ver = events[-1].stream_version
+            if expected_version is not None and cur_ver != expected_version:
+                return Outcome(f"cmd-{uuid4()}", ReceiptStatus.REFUSED, error="STALE_VERSION")
+            ev_type = (EventType.RECOVERY_VERIFIED if disposition == "pass"
+                       else EventType.VERIFICATION_FAILED if disposition == "fail"
+                       else EventType.STAGE_STOPPED)
+            ev = _event(incident_id, cur_ver + 1, command.run_id or events[0].run_id,
+                        actor, ev_type, {"verification": v_data,
+                                         "deployment_synced": payload.get("deployment_synced")})
+            self._store.commit(incident_id, cur_ver, (ev,))
+            self._proposal_keys[(scope, idempotency_key)] = (digest, cur_ver + 1)
+            return Outcome(f"cmd-{uuid4()}", ReceiptStatus.APPLIED, version=cur_ver + 1)
+
+    def close_incident(
+        self, command: CommandRequest, actor: Actor,
+        expected_version: int, idempotency_key: str,
+    ) -> Outcome:
+        return Outcome(f"cmd-{uuid4()}", ReceiptStatus.REFUSED,
+                       error="NON_DURABLE_MODE", detail="Incident closure requires durable store")
+
+    def list_closures(self, incident_id: str) -> list[dict[str, Any]]:
+        return []

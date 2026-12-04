@@ -24,6 +24,8 @@ from backend.contracts import (
     Scope,
     Severity,
     TimeWindow,
+    Verification,
+    VerificationDisposition,
     canonical_payload_digest,
 )
 
@@ -33,9 +35,27 @@ def project_incident(events: tuple[EventEnvelope, ...]) -> IncidentView:
     first = events[0]
     lifecycle = LifecycleState.DETECTED
     decision = HumanDecisionState.PENDING
+    verification: Verification | None = None
     for event in events[1:]:
         if "lifecycle" in event.payload:
             lifecycle = LifecycleState(event.payload["lifecycle"])
+        if event.event_type is EventType.INCIDENT_REOPENED:
+            verification = None
+        elif isinstance(event.payload.get("verification"), dict):
+            v = event.payload["verification"]
+            verification = Verification(
+                id=str(v["id"]),
+                action_ref=str(v.get("action_ref", "")),
+                cause_removed=v.get("cause_removed"),
+                symptom_resolved=v.get("symptom_resolved"),
+                hold_start=v.get("hold_start"),
+                hold_end=v.get("hold_end"),
+                coverage=float(v["coverage"]) if v.get("coverage") is not None else None,
+                sli_refs=tuple(v.get("sli_refs") or ()),
+                disposition=VerificationDisposition(str(v.get("disposition", "unknown")).lower()),
+                sync_ref=v.get("sync_ref"),
+                remaining_gap=v.get("remaining_gap"),
+            )
         if event.event_type is EventType.APPROVAL_DECIDED:
             kind = event.payload.get("decision")
             if kind == "approve":
@@ -60,6 +80,7 @@ def project_incident(events: tuple[EventEnvelope, ...]) -> IncidentView:
         severity_reason="Provisional intake; signal evaluation has not run",
         scope=Scope(environment="fixture-replay", service=first.payload.get("service")),
         impact=None,
+        verification=verification,
         gaps=("SIGNAL_ENGINE_PENDING", "INVESTIGATION_ENGINE_PENDING"),
         degraded_sources=("contract-doubles",),
         allowed_actions=(),
