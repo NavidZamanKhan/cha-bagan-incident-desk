@@ -1,3 +1,4 @@
+import type { ReactNode } from "react";
 import type { DataSourceMode, KillSwitchState } from "@/api/index.ts";
 import type { NavSection } from "@/components/Layout.tsx";
 import { cn } from "@/lib/utils";
@@ -13,7 +14,8 @@ interface SidebarProps {
   onModeChange: (mode: DataSourceMode) => void;
   killSwitch: KillSwitchState | null;
   onOpenKillSwitch: () => void;
-  actorLabel: string;
+  /** Who is signed in, and the sign-in / sign-out button. */
+  session: ReactNode;
 }
 
 /** Left menu. On a phone it stacks above the page instead of sitting beside it. */
@@ -52,7 +54,7 @@ export function Sidebar(props: SidebarProps) {
       <div className="mt-auto flex flex-col gap-2.5">
         <DataSourceSwitch mode={props.mode} onChange={props.onModeChange} />
         <KillSwitchStatus killSwitch={props.killSwitch} onOpen={props.onOpenKillSwitch} />
-        <p className="px-1 text-[13px] text-muted-foreground">{props.actorLabel}</p>
+        {props.session}
       </div>
     </nav>
   );

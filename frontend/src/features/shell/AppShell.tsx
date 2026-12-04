@@ -10,7 +10,7 @@ interface AppShellProps {
   onModeChange: (mode: DataSourceMode) => void;
   killSwitch: KillSwitchState | null;
   onManageKillSwitch: () => void;
-  actorLabel: string;
+  session: ReactNode;
   /** Messages shown above every page: backend errors, non-durable store, and so on. */
   banners?: ReactNode;
   children: ReactNode;
@@ -27,7 +27,7 @@ export function AppShell(props: AppShellProps) {
         onModeChange={props.onModeChange}
         killSwitch={props.killSwitch}
         onOpenKillSwitch={props.onManageKillSwitch}
-        actorLabel={props.actorLabel}
+        session={props.session}
       />
       <main className="min-w-0 flex-1 px-5 pt-7 pb-14 sm:px-10">
         {props.banners ? <div className="mx-auto mb-5 flex max-w-[1220px] flex-col gap-2">{props.banners}</div> : null}

@@ -2,7 +2,7 @@ import type { ReactNode } from "react";
 import { Leaf } from "lucide-react";
 import { StatusBadge } from "./StatusStates.tsx";
 
-export type NavSection = "desk" | "scenarios" | "review" | "platform";
+export type NavSection = "desk" | "scenarios" | "review" | "platform" | "architecture";
 
 export interface NavItem {
   id: NavSection;

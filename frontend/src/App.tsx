@@ -11,6 +11,10 @@ import {
 import { AutonomyControls } from "./components/AutonomyControls.tsx";
 import type { NavSection } from "./components/Layout.tsx";
 import { AppShell } from "./features/shell/AppShell.tsx";
+import { ArchitecturePage } from "./features/architecture/ArchitecturePage.tsx";
+import { SessionPanel } from "./features/session/SessionPanel.tsx";
+import { SignInDialog } from "./features/session/SignInDialog.tsx";
+import { getBearerToken, signOut, type SessionActor } from "./api/session.ts";
 import {
   DegradedBadge,
   ErrorBanner,
@@ -28,6 +32,7 @@ const SECTION_META: Record<NavSection, { title: string; subtitle: string }> = {
   scenarios: { title: "Scenarios & Replay", subtitle: "Replay a fixture to inspect how the desk handles an incident or suppresses a page." },
   review: { title: "Review & Learning", subtitle: "Inspect incident history, post-incident reports, and calibration." },
   platform: { title: "Platform Health", subtitle: "Check backend readiness, worker health, and global safety controls." },
+  architecture: { title: "Architecture", subtitle: "How the desk is built and what each part is doing now." },
 };
 
 export default function App() {
@@ -47,6 +52,9 @@ export default function App() {
   const [reviewRefresh, setReviewRefresh] = useState(0);
   const [focusControls, setFocusControls] = useState(false);
   const controlsHeadingRef = useRef<HTMLDivElement>(null);
+  const [sessionActor, setSessionActor] = useState<SessionActor | null>(null);
+  const [signInOpen, setSignInOpen] = useState(false);
+  const apiBaseUrl = import.meta.env.VITE_API_BASE_URL ?? "";
 
   const activeRequestRef = useRef<AbortController | null>(null);
   const requestSeqRef = useRef<number>(0);
@@ -54,9 +62,10 @@ export default function App() {
   const client = useMemo(
     () =>
       createDeskApiClient(dataMode, {
-        baseUrl: import.meta.env.VITE_API_BASE_URL ?? "",
+        baseUrl: apiBaseUrl,
+        getAuthToken: getBearerToken,
       }),
-    [dataMode],
+    [dataMode, apiBaseUrl],
   );
 
   const loadBootstrapState = useCallback(async () => {
@@ -161,9 +170,29 @@ export default function App() {
       onModeChange={handleModeSwitch}
       killSwitch={killSwitch}
       onManageKillSwitch={handleManageKillSwitch}
-      actorLabel={isMock ? "Mock operator (no sign-in)" : "Backend authorization"}
+      session={
+        <SessionPanel
+          mode={dataMode}
+          actor={sessionActor}
+          onSignIn={() => setSignInOpen(true)}
+          onSignOut={() => {
+            signOut();
+            setSessionActor(null);
+            void loadBootstrapState();
+          }}
+        />
+      }
     >
-      {activeSection !== "desk" ? (
+      <SignInDialog
+        open={signInOpen}
+        onOpenChange={setSignInOpen}
+        baseUrl={apiBaseUrl}
+        onSignedIn={(actor) => {
+          setSessionActor(actor);
+          void loadBootstrapState();
+        }}
+      />
+      {activeSection !== "desk" && activeSection !== "architecture" ? (
         <div className="mx-auto mb-6 max-w-[1220px]">
           <h1 className="text-3xl font-extrabold tracking-tight">{meta.title}</h1>
           <p className="mt-2 text-base text-muted-foreground">{meta.subtitle}</p>
@@ -200,6 +229,10 @@ export default function App() {
           onControlStateChanged={() => void loadBootstrapState()}
           onNavigateSection={handleNavigateSection}
         />
+      ) : null}
+
+      {activeSection === "architecture" ? (
+        <ArchitecturePage key={dataMode} client={client} mode={dataMode} />
       ) : null}
 
       {activeSection === "scenarios" ? (

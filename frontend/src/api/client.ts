@@ -83,7 +83,7 @@ export const API_ENDPOINT_CATALOG: Readonly<Record<string, EndpointMetadata>> = 
   transition: { method: "PATCH", path: "/api/v1/incidents/{id}", status: "implemented", note: "Lifecycle transition with preconditions" },
   executeAction: { method: "POST", path: "/api/v1/incidents/{id}/actions", status: "implemented", note: "Live route reserves effects; a read-only preview is unavailable" },
   platform: { method: "GET", path: "/api/v1/platform", status: "implemented", note: "Platform health, kill switch, and worker state" },
-  session: { method: "POST", path: "/api/v1/session", status: "pending_backend", note: "OpenAPI contract route; pending backend wiring" },
+  session: { method: "POST", path: "/api/v1/session", status: "implemented", note: "Checks the bearer token; returns subject and role" },
   attribution: { method: "POST", path: "/api/v1/incidents/{id}/attribution", status: "pending_backend", note: "OpenAPI contract route; pending backend wiring" },
   verification: { method: "POST", path: "/api/v1/incidents/{id}/verification", status: "implemented", note: "Dual-verdict verification check (cause_removed + symptom_resolved)" },
   closure: { method: "POST", path: "/api/v1/incidents/{id}/closure", status: "implemented", note: "Gated incident closure requiring passing verification & If-Match" },
@@ -263,6 +263,8 @@ export interface HttpClientOptions {
   baseUrl?: string;
   defaultTimeoutMs?: number;
   fetchImpl?: typeof fetch;
+  /** Returns the in-memory session token, if signed in. Sent as Authorization: Bearer. */
+  getAuthToken?: () => string | null;
 }
 
 export class HttpDeskApiClient implements DeskApiClient {
@@ -270,11 +272,13 @@ export class HttpDeskApiClient implements DeskApiClient {
   private readonly baseUrl: string;
   private readonly defaultTimeoutMs: number;
   private readonly fetchImpl: typeof fetch;
+  private readonly getAuthToken: () => string | null;
 
   constructor(options: HttpClientOptions = {}) {
     this.baseUrl = (options.baseUrl ?? "").replace(/\/+$/, "");
     this.defaultTimeoutMs = options.defaultTimeoutMs ?? 15_000;
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
+    this.getAuthToken = options.getAuthToken ?? (() => null);
   }
 
   private async request<T>(
@@ -316,6 +320,10 @@ export class HttpDeskApiClient implements DeskApiClient {
     }, timeoutMs);
 
     const headers: Record<string, string> = { Accept: "application/json" };
+    const token = this.getAuthToken();
+    if (token) {
+      headers.Authorization = `Bearer ${token}`;
+    }
     let serializedBody: string | undefined;
     if (params.body !== undefined) {
       headers["Content-Type"] = "application/json";
