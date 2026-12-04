@@ -1,5 +1,17 @@
 """backend.adapters.reasoning package."""
 
+from backend.adapters.reasoning.fault_adapter import (
+    DEFAULT_FAULTS_FIXTURE_PATH,
+    FAULT_ADAPTER_NAME,
+    FAULT_MODEL_NAME,
+    FaultEntry,
+    FaultFixtureError,
+    FaultFixtureSet,
+    FaultReasoningAdapter,
+    adapt_fault_entry_to_reply_text,
+    load_fault_entries,
+    load_fault_fixture,
+)
 from backend.adapters.reasoning.llm_adapter import (
     DEFAULT_MAX_RESPONSE_BYTES,
     DEFAULT_TRUSTED_LOCAL_HOSTS,
@@ -26,8 +38,15 @@ from backend.adapters.reasoning.rules_adapter import (
 )
 
 __all__ = [
+    "DEFAULT_FAULTS_FIXTURE_PATH",
     "DEFAULT_MAX_RESPONSE_BYTES",
     "DEFAULT_TRUSTED_LOCAL_HOSTS",
+    "FAULT_ADAPTER_NAME",
+    "FAULT_MODEL_NAME",
+    "FaultEntry",
+    "FaultFixtureError",
+    "FaultFixtureSet",
+    "FaultReasoningAdapter",
     "HttpResponse",
     "HttpTransport",
     "LLMReasoningAdapter",
@@ -43,7 +62,10 @@ __all__ = [
     "RulesReasoningAdapter",
     "VALID_FALLBACK_MODES",
     "VALID_LLM_PROVIDERS",
+    "adapt_fault_entry_to_reply_text",
     "format_runtime_attribution",
     "format_runtime_plan_candidates",
     "format_runtime_tool_result",
+    "load_fault_entries",
+    "load_fault_fixture",
 ]
