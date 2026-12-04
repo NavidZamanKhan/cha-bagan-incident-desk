@@ -8,7 +8,15 @@ from fastapi.testclient import TestClient
 from backend.adapters.persistence._postgres import _connect, _install_schema
 from backend.adapters.persistence.authorization import PostgresAuthorization
 from backend.api.app import app, create_app
-from backend.contracts import Actor, ActorRole
+from backend.application.agent_bridge import AgentRunnerOutput
+from backend.contracts import (
+    Actor,
+    ActorRole,
+    CommandRequest,
+    ReceiptStatus,
+    TrajectoryStep,
+    canonical_payload_digest,
+)
 
 
 def test_replay_intake_and_read_routes():
@@ -172,5 +180,70 @@ def test_http_authorization_kill_switch_and_fail_closed_actions():
                 cur.execute("DELETE FROM platform_audit.reservations WHERE scope_key IN (%s,%s,%s,%s)",
                             ("replay-intake", f"pipeline:{incident_id}",
                              f"transition:{incident_id}", f"control:{incident_id}"))
+                cur.execute("DELETE FROM platform_audit.events WHERE stream_id = %s", (incident_id,))
+                cur.execute("DELETE FROM platform_audit.streams WHERE stream_id = %s", (incident_id,))
+
+
+def test_postgres_agent_proposal_persists_trajectory_and_binds_human_approval():
+    _install_schema()
+    lead = Actor("lead-agent-test", ActorRole.SRE_LEAD)
+    actions = [{"operation": "open_revert_pr", "target": "ledger-service"}]
+    action_digest = canonical_payload_digest(actions)
+
+    def runner(incident_id, run_ctx, queries, cmd_service, clock, budget, autonomy, kill_active):
+        agent_actor = Actor("agent-local", ActorRole.AGENT)
+        prop = cmd_service.handle(
+            CommandRequest("propose_plan", incident_id, run_ctx.run_id, payload={
+                "proposal_id": "pg-prop-1", "plan_version": 1,
+                "actions": actions, "action_digest": action_digest,
+                "reason": "Revert connection pool limit",
+            }),
+            agent_actor, None, f"proposal:{incident_id}:1",
+        )
+        assert prop.status is ReceiptStatus.APPLIED
+        step = TrajectoryStep(
+            step_id=f"pg-step-{incident_id}", run_id=run_ctx.run_id, incident_id=incident_id,
+            step_index=0, input_digest="in-1", reasoning_summary="Proposed revert plan",
+            tool_name="propose_plan", arguments={"target": "ledger-service"},
+            result_ref="pg-prop-1", error=None, guard_trace=None,
+            duration_ms=5.0, stop_reason="completed",
+        )
+        return AgentRunnerOutput((step,), "completed", {"steps": 1}, ("pg-prop-1",))
+
+    authed_app = create_app(
+        actor_provider=lambda _req: lead,
+        trusted_subjects=frozenset({lead.subject}),
+        agent_runner=runner,
+    )
+    client = TestClient(authed_app)
+    key = f"pg-agent-{uuid4()}"
+    incident_id = None
+    try:
+        run = client.post("/api/v1/runs",
+                          json={"dataset_ref": "corrected/scenario-A.compact.json"},
+                          headers={"Idempotency-Key": key}).json()
+        incident_id = run["incident_id"]
+        inv = client.post(f"/api/v1/incidents/{incident_id}/investigate")
+        assert inv.status_code == 200 and inv.json()["trajectory_count"] == 1
+        traj = client.get(f"/api/v1/incidents/{incident_id}/trajectory").json()["items"]
+        assert len(traj) == 1 and traj[0]["tool_name"] == "propose_plan"
+
+        # Human SRE_LEAD can now approve the exact persisted agent plan proposal!
+        ver = client.get(f"/api/v1/incidents/{incident_id}").json()["version"]
+        approved = client.post(
+            f"/api/v1/incidents/{incident_id}/approvals",
+            json={"decision": "approve", "action_digest": action_digest, "plan_version": 1,
+                  "rationale": "Verified evidence"},
+            headers={"If-Match": str(ver), "Idempotency-Key": f"{key}-approve"},
+        )
+        assert approved.status_code == 200
+        assert client.get(f"/api/v1/incidents/{incident_id}").json()["decision"] == "confirmed"
+    finally:
+        with _connect() as conn, conn.cursor() as cur:
+            if incident_id:
+                cur.execute("DELETE FROM platform_audit.safety_decisions WHERE incident_id = %s", (incident_id,))
+                cur.execute("DELETE FROM platform_audit.reservations WHERE scope_key IN (%s,%s,%s,%s,%s)",
+                            ("replay-intake", f"pipeline:{incident_id}", f"proposal:{incident_id}",
+                             f"agent-step:{incident_id}", f"decision:{incident_id}"))
                 cur.execute("DELETE FROM platform_audit.events WHERE stream_id = %s", (incident_id,))
                 cur.execute("DELETE FROM platform_audit.streams WHERE stream_id = %s", (incident_id,))

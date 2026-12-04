@@ -24,16 +24,23 @@ from starlette.responses import JSONResponse
 from backend.adapters.persistence._postgres import PostgresAuditStore
 from backend.adapters.persistence.authorization import MemoryAuthorization, PostgresAuthorization
 from backend.adapters.persistence.memory import MemoryAuditStore
+from backend.application.agent_bridge import (
+    AgentInvestigationService,
+    AgentRunnerFn,
+    build_fixture_queries,
+)
 from backend.application.commands import PlatformIncidentCommand
 from backend.application.intake import ReplayIntake, project_incident, run_from_event
 from backend.application.pipeline import PipelineComponents, PipelineOrchestrator, pipeline_progress
 from backend.contracts import (
     Actor,
+    ActorRole,
     AutonomyLevel,
     ClockMode,
     CommandRequest,
     DataQuality,
     ErrorCode,
+    EventType,
     EvidenceKind,
     EvidenceRef,
     IdempotencyConflictError,
@@ -46,8 +53,10 @@ from backend.contracts import (
     Queries,
     ReceiptStatus,
     Run,
+    RunContext,
     RunReading,
     RunStatus,
+    Scope,
     StaleVersionError,
     TimeWindow,
     canonical_payload_digest,
@@ -141,6 +150,7 @@ def create_app(
     pipeline_profiles: Mapping[str, PipelineComponents] | None = None,
     actor_provider: Callable[[Request], Actor | None] | None = None,
     trusted_subjects: frozenset[str] = frozenset(),
+    agent_runner: AgentRunnerFn | None = None,
 ) -> FastAPI:
     configured_pg = "CHA_BAGAN_PG_PASSWORD_FILE" in os.environ
     backend = os.getenv("CHA_BAGAN_STORE_BACKEND") or ("postgres" if configured_pg else "memory")
@@ -161,11 +171,21 @@ def create_app(
     app.state.audit_store = audit_store
     app.state.store_mode = "postgres" if backend == "postgres" else "non-durable-memory"
     app.state.auth_ledger = (PostgresAuthorization() if backend == "postgres"
-                             else MemoryAuthorization())
+                             else MemoryAuthorization(audit_store))
+    effective_subjects = (
+        trusted_subjects | frozenset({"agent-local"}) if agent_runner is not None
+        else trusted_subjects
+    )
     app.state.command_service = PlatformIncidentCommand(
         audit_store,
         app.state.auth_ledger,
-        trusted_subjects,
+        effective_subjects,
+    )
+    app.state.agent_service = AgentInvestigationService(
+        app.state.command_service,
+        app.state.auth_ledger,
+        agent_runner=agent_runner,
+        agent_actor=Actor("agent-local", ActorRole.AGENT),
     )
 
     def error_response(status: int, code: ErrorCode | str, message: str, detail: str):
@@ -331,6 +351,48 @@ def create_app(
         if not events:
             raise HTTPException(404, "History not found")
         return {"items": jsonable_encoder(events), "next_cursor": None}
+
+    @app.get("/api/v1/incidents/{incident_id}/trajectory")
+    def trajectory(incident_id: str, store: Store):
+        events = store.read(incident_id)
+        if not events:
+            raise HTTPException(404, "Incident not found")
+        steps = [
+            {"event_id": e.event_id, "stream_version": e.stream_version,
+             "recorded_at": e.recorded_at, **e.payload}
+            for e in events if e.event_type is EventType.AGENT_STEP_RECORDED
+        ]
+        return {"items": jsonable_encoder(steps), "next_cursor": None}
+
+    @app.post("/api/v1/incidents/{incident_id}/investigate")
+    def investigate(incident_id: str, store: Store):
+        events = store.read(incident_id)
+        if not events:
+            raise HTTPException(404, "Incident not found")
+        run = run_from_event(events[0])
+        fixture, source_hash = _fixture(run.dataset_ref)
+        if source_hash != run.source_hash:
+            raise HTTPException(409, {"error": ErrorCode.SOURCE_UNAVAILABLE.value,
+                                      "message": "Fixture changed since replay intake",
+                                      "detail": "Source hash differs from the persisted run"})
+        queries = build_fixture_queries(fixture, run.dataset_ref)
+        run_context = RunContext(
+            run_id=run.id,
+            scope=Scope(environment="fixture-replay"),
+            as_of=run.original_window.end,
+            config_version=run.config_version,
+            adapter_profile=run.adapter_profile,
+            correlation_id=incident_id,
+        )
+        try:
+            result = app.state.agent_service.investigate(incident_id, run_context, queries)
+        except LookupError:
+            raise HTTPException(503, {
+                "error": ErrorCode.SOURCE_UNAVAILABLE.value,
+                "message": "AgentLoop unavailable",
+                "detail": "Bounded AgentLoop runner is not configured in this runtime",
+            }) from None
+        return jsonable_encoder(result)
 
     @app.get("/api/v1/evidence/{ref}")
     def evidence(ref: str, store: Store):
