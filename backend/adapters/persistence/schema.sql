@@ -140,3 +140,32 @@ CREATE TABLE IF NOT EXISTS platform_audit.refusal_audit (
     detail text,
     recorded_at timestamptz NOT NULL DEFAULT now()
 );
+
+-- Step 9 worker execution ledger and heartbeats.
+CREATE TABLE IF NOT EXISTS platform_audit.outbox_executions (
+    outbox_id text PRIMARY KEY REFERENCES platform_audit.outbox(id) ON DELETE CASCADE,
+    incident_id text NOT NULL,
+    effect_key text NOT NULL UNIQUE,
+    execution_mode text NOT NULL CHECK (execution_mode IN ('simulated')),
+    status text NOT NULL CHECK (
+        status IN ('queued', 'admitted', 'applied', 'reconciled', 'compensated',
+                   'retry_scheduled', 'refused', 'failed', 'ambiguous')
+    ),
+    attempts integer NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+    last_fence bigint NOT NULL DEFAULT 0 CHECK (last_fence >= 0),
+    admitted_at timestamptz,
+    provider_ref text,
+    failure_reason text,
+    reconciled_at timestamptz,
+    updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS platform_audit.worker_heartbeats (
+    worker_id text PRIMARY KEY,
+    started_at timestamptz NOT NULL DEFAULT now(),
+    last_heartbeat_at timestamptz NOT NULL DEFAULT now(),
+    status text NOT NULL CHECK (status IN ('running', 'stopped')),
+    processed_count bigint NOT NULL DEFAULT 0 CHECK (processed_count >= 0),
+    failed_count bigint NOT NULL DEFAULT 0 CHECK (failed_count >= 0),
+    last_error text
+);

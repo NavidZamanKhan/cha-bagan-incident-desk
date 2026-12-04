@@ -416,14 +416,31 @@ def create_app(
     @app.get("/api/v1/platform")
     def platform_health():
         kill_state = app.state.auth_ledger.get_kill_state()
+        worker_health = app.state.auth_ledger.get_worker_health()
+        alerts: list[dict[str, object]] = []
+        if backend == "postgres":
+            if worker_health["outbox_pending"] > 0 and worker_health["workers_active"] == 0:
+                alerts.append({
+                    "code": "WORKER_UNAVAILABLE",
+                    "severity": "warning",
+                    "detail": "Pending outbox work with no active worker heartbeat",
+                })
+            if worker_health["outbox_ambiguous"] > 0:
+                alerts.append({
+                    "code": "AMBIGUOUS_OUTBOX_EFFECTS",
+                    "severity": "critical",
+                    "detail": "One or more outbox executions require operator reconciliation",
+                })
+        status = ("ready" if backend == "postgres" and not alerts else "degraded")
         return {
-            "status": "ready" if backend == "postgres" else "degraded",
+            "status": status,
             "durable_store": backend == "postgres",
             "telemetry_mode": "fixture",
             "kill_switch_enabled": kill_state["kill_enabled"],
             "kill_version": kill_state["version"],
             "store_mode": app.state.store_mode,
-            "alerts": [],
+            "alerts": alerts,
+            **worker_health,
         }
 
     @app.put("/api/v1/controls/kill-switch")

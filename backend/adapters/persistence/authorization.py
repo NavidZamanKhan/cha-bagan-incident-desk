@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from threading import RLock
-from typing import Any
+from typing import Any, Literal
 from uuid import uuid4
 
 from psycopg.types.json import Jsonb
@@ -41,6 +41,51 @@ def _normalize_expires_at(value: Any) -> str | None:
     if parsed.tzinfo is None:
         raise ValueError("expires_at must include a timezone")
     return parsed.astimezone(UTC).isoformat()
+
+
+_SIMULATED_DESTINATION = "remediation:simulated"
+
+# Only domain/plan/evidence/policy/control changes invalidate an existing approval.
+# Internal worker progress, queuing, execution, and refusal events never invalidate it.
+_APPROVAL_INVALIDATING_EVENTS = [
+    "plan_proposed",
+    "plan_edited",
+    "evidence_linked",
+    "cause_attributed",
+    "attribution_corrected",
+    "approval_decided",
+    "control_changed",
+    "incident_resolved",
+    "incident_escalated",
+    "incident_reopened",
+]
+
+
+def make_effect_key(incident_id: str, action_digest: str, idempotency_key: str) -> str:
+    """Collision-resistant effect key incorporating full incident scope, action digest, and command key."""
+    return "eff-" + canonical_payload_digest({
+        "incident_id": incident_id,
+        "action_digest": action_digest,
+        "idempotency_key": idempotency_key,
+    })
+
+
+@dataclass(frozen=True)
+class OutboxAdmission:
+    """Atomic pre-execution admission or reconciliation decision for a leased outbox row."""
+
+    outcome: Literal["admitted", "reconcile_existing", "refused", "stale_lease"]
+    outbox_id: str
+    incident_id: str = ""
+    run_id: str = ""
+    effect_key: str = ""
+    action_digest: str = ""
+    kill_enabled: bool = True
+    kill_version: int = 0
+    attempts: int = 0
+    reason: str | None = None
+    command_payload: dict[str, Any] | None = None
+    actor: Actor | None = None
 
 
 def _event(stream_id: str, version: int, run_id: str, actor: Actor,
@@ -103,8 +148,8 @@ class PostgresAuthorization:
                     "VALUES (%s,%s,%s,%s,'applied',%s)",
                     (scope, key, digest, f"cmd-{uuid4()}", Jsonb({"version": version})))
 
-    def _append(self, cur, stream_id: str, run_id: str, actor: Actor,
-                kind: EventType, payload: dict[str, Any]) -> int:
+    def _append_with_id(self, cur, stream_id: str, run_id: str, actor: Actor,
+                        kind: EventType, payload: dict[str, Any]) -> tuple[int, str]:
         cur.execute("INSERT INTO platform_audit.streams (stream_id) VALUES (%s) ON CONFLICT DO NOTHING",
                     (stream_id,))
         cur.execute("SELECT version FROM platform_audit.streams WHERE stream_id = %s FOR UPDATE",
@@ -116,6 +161,11 @@ class PostgresAuthorization:
                     (event.event_id, stream_id, version, Jsonb(asdict(event))))
         cur.execute("UPDATE platform_audit.streams SET version = %s WHERE stream_id = %s",
                     (version, stream_id))
+        return version, event.event_id
+
+    def _append(self, cur, stream_id: str, run_id: str, actor: Actor,
+                kind: EventType, payload: dict[str, Any]) -> int:
+        version, _ = self._append_with_id(cur, stream_id, run_id, actor, kind, payload)
         return version
 
     def kill(self, actor: Actor, enabled: bool, expected_version: int,
@@ -423,8 +473,8 @@ class PostgresAuthorization:
                 else:
                     cur.execute("SELECT count(*) FROM platform_audit.events "
                                 "WHERE stream_id = %s AND stream_version > %s "
-                                "AND body->>'event_type' NOT IN ('action_refused','command_queued')",
-                                (incident_id, approval[2]))
+                                "AND body->>'event_type' = ANY(%s)",
+                                (incident_id, approval[2], _APPROVAL_INVALIDATING_EVENTS))
                     if cur.fetchone()[0]:
                         reason = "APPROVAL_REQUIRED"
                     else:
@@ -434,6 +484,7 @@ class PostgresAuthorization:
                         reason = ("ACTION_BUDGET_EXHAUSTED"
                                   if cur.fetchone()[0] >= max_actions_per_hour else None)
             status = "refused" if reason else "reserved"
+            effect_key = make_effect_key(incident_id, digest, idempotency_key)
             cur.execute("INSERT INTO platform_audit.action_admissions "
                         "(incident_id, idempotency_key, payload_digest, status, reason) "
                         "VALUES (%s,%s,%s,%s,%s)",
@@ -442,14 +493,44 @@ class PostgresAuthorization:
                 self._audit_refusal(cur, incident_id, "reserve_action", actor,
                                     idempotency_key, reason, "External remediation remains disabled")
             run_id = self._resolve_run_id(cur, incident_id, command.run_id)
-            self._append(cur, incident_id, run_id, actor,
-                         EventType.ACTION_REFUSED if reason else EventType.COMMAND_QUEUED,
-                         {"reason": reason, "effect_reserved": not bool(reason),
-                          "kill_version": kill_version,
-                          "action_digest": digest, "external_execution": False})
+            version, event_id = self._append_with_id(
+                cur, incident_id, run_id, actor,
+                EventType.ACTION_REFUSED if reason else EventType.COMMAND_QUEUED,
+                {"reason": reason, "effect_reserved": not bool(reason),
+                 "kill_version": kill_version,
+                 "action_digest": digest, "effect_key": effect_key,
+                 "execution_mode": "simulated", "external_execution": False},
+            )
+            if reason is None:
+                outbox_id = f"out-{uuid4()}"
+                outbox_payload = {
+                    "incident_id": incident_id,
+                    "run_id": run_id,
+                    "action_digest": digest,
+                    "idempotency_key": idempotency_key,
+                    "effect_key": effect_key,
+                    "execution_mode": "simulated",
+                    "real_remediation_permitted": False,
+                    "command": command.payload,
+                    "actor_subject": actor.subject,
+                    "actor_role": actor.role.value,
+                    "kill_version": kill_version,
+                }
+                cur.execute(
+                    "INSERT INTO platform_audit.outbox "
+                    "(id, event_id, destination, delivery_key, payload, status, fence, attempts) "
+                    "VALUES (%s, %s, %s, %s, %s, 'pending', 0, 0)",
+                    (outbox_id, event_id, _SIMULATED_DESTINATION, effect_key, Jsonb(outbox_payload)),
+                )
+                cur.execute(
+                    "INSERT INTO platform_audit.outbox_executions "
+                    "(outbox_id, incident_id, effect_key, execution_mode, status, attempts, last_fence) "
+                    "VALUES (%s, %s, %s, 'simulated', 'queued', 0, 0)",
+                    (outbox_id, incident_id, effect_key),
+                )
             return Outcome(f"cmd-{uuid4()}",
                            ReceiptStatus.REFUSED if reason else ReceiptStatus.PENDING,
-                           version=row[0] + 1,
+                           version=version,
                            guard_trace=guard, error=reason,
                            detail="External remediation remains disabled")
 
@@ -460,6 +541,270 @@ class PostgresAuthorization:
                     (incident_id,))
         row = cur.fetchone()
         return AutonomyLevel(row[0]) if row else AutonomyLevel.L0
+
+    def admit_outbox_execution(
+        self, outbox_id: str, fence: int, worker_id: str, *, l3_allowlisted: bool = False,
+    ) -> OutboxAdmission:
+        """Atomically verify lease, fencing, kill-switch, and approval before effect admission."""
+        with _connect() as conn, conn.cursor() as cur:
+            cur.execute("SELECT kill_enabled, version FROM platform_audit.safety_control "
+                        "WHERE id = true FOR UPDATE")
+            kill_enabled, kill_version = cur.fetchone()
+            cur.execute(
+                "SELECT destination, delivery_key, payload, status, fence, worker_id, attempts, "
+                "(lease_until > now()) AS lease_valid "
+                "FROM platform_audit.outbox WHERE id = %s FOR UPDATE",
+                (outbox_id,),
+            )
+            ob = cur.fetchone()
+            if (ob is None or ob[3] != "leased" or int(ob[4]) != fence
+                    or ob[5] != worker_id or not ob[7]):
+                return OutboxAdmission("stale_lease", outbox_id, kill_enabled=bool(kill_enabled),
+                                       kill_version=int(kill_version))
+            destination, delivery_key, payload, _status, _fence, _wid, attempts, _valid = ob
+            incident_id = str(payload.get("incident_id", ""))
+            run_id = str(payload.get("run_id", ""))
+            action_digest = str(payload.get("action_digest", ""))
+            idempotency_key = str(payload.get("idempotency_key", ""))
+            effect_key = str(payload.get("effect_key") or delivery_key)
+            command_payload = dict(payload.get("command") or {})
+            actor = Actor(
+                subject=str(payload.get("actor_subject", "worker")),
+                role=ActorRole(payload.get("actor_role", ActorRole.SYSTEM.value)),
+            )
+
+            # Explicitly isolate simulated execution; real remediation remains disabled.
+            if (destination != _SIMULATED_DESTINATION
+                    or payload.get("execution_mode") != "simulated"
+                    or payload.get("real_remediation_permitted") is True):
+                reason = "REAL_REMEDIATION_DISABLED"
+                cur.execute(
+                    "UPDATE platform_audit.outbox SET status = 'acked' "
+                    "WHERE id = %s AND fence = %s AND worker_id = %s",
+                    (outbox_id, fence, worker_id),
+                )
+                self._audit_refusal(cur, incident_id or None, "worker_dispatch", actor,
+                                    idempotency_key, reason, "Real external remediation is disabled")
+                if incident_id:
+                    self._append(cur, incident_id, run_id, actor, EventType.ACTION_REFUSED,
+                                 {"reason": reason, "outbox_id": outbox_id, "fence": fence,
+                                  "effect_key": effect_key, "external_execution": False})
+                return OutboxAdmission("refused", outbox_id, incident_id, run_id, effect_key,
+                                       action_digest, bool(kill_enabled), int(kill_version),
+                                       int(attempts), reason, command_payload, actor)
+
+            cur.execute(
+                "SELECT admitted_at, status FROM platform_audit.outbox_executions "
+                "WHERE outbox_id = %s FOR UPDATE",
+                (outbox_id,),
+            )
+            exec_row = cur.fetchone()
+            if exec_row is None:
+                cur.execute(
+                    "INSERT INTO platform_audit.outbox_executions "
+                    "(outbox_id, incident_id, effect_key, execution_mode, status, attempts, last_fence) "
+                    "VALUES (%s, %s, %s, 'simulated', 'queued', %s, %s)",
+                    (outbox_id, incident_id, effect_key, int(attempts), fence),
+                )
+                admitted_at = None
+            else:
+                admitted_at = exec_row[0]
+
+            # Previously admitted effects MUST continue reconciling even when kill switch is enabled.
+            if admitted_at is not None:
+                cur.execute(
+                    "UPDATE platform_audit.outbox_executions "
+                    "SET attempts = %s, last_fence = %s, updated_at = now() WHERE outbox_id = %s",
+                    (int(attempts), fence, outbox_id),
+                )
+                return OutboxAdmission("reconcile_existing", outbox_id, incident_id, run_id,
+                                       effect_key, action_digest, bool(kill_enabled),
+                                       int(kill_version), int(attempts), None,
+                                       command_payload, actor)
+
+            # Lock incident stream and revalidate kill-switch, autonomy, and approval atomically.
+            cur.execute("SELECT version FROM platform_audit.streams WHERE stream_id = %s FOR UPDATE",
+                        (incident_id,))
+            stream_row = cur.fetchone()
+            reason: str | None = None
+            if stream_row is None:
+                reason = "UNKNOWN_ENTITY"
+            elif kill_enabled:
+                reason = "KILL_SWITCH_ENABLED"
+            else:
+                level = self._autonomy_level(cur, incident_id)
+                if level in (AutonomyLevel.L0, AutonomyLevel.L1) or (
+                    level is AutonomyLevel.L3 and not l3_allowlisted
+                ):
+                    reason = "AUTONOMY_LEVEL"
+                else:
+                    cur.execute(
+                        "SELECT decision, plan_version, approved_incident_version, expires_at "
+                        "FROM platform_audit.safety_decisions "
+                        "WHERE incident_id = %s AND action_digest = %s",
+                        (incident_id, action_digest),
+                    )
+                    approval = cur.fetchone()
+                    req_pv = command_payload.get("plan_version")
+                    if not approval or approval[0] != "approve" or (
+                        req_pv is not None and int(approval[1]) != int(req_pv)
+                    ) or (approval[3] is not None and approval[3] <= datetime.now(UTC)):
+                        reason = "APPROVAL_REQUIRED"
+                    else:
+                        cur.execute(
+                            "SELECT count(*) FROM platform_audit.events "
+                            "WHERE stream_id = %s AND stream_version > %s "
+                            "AND body->>'event_type' = ANY(%s)",
+                            (incident_id, approval[2], _APPROVAL_INVALIDATING_EVENTS),
+                        )
+                        if cur.fetchone()[0]:
+                            reason = "APPROVAL_REQUIRED"
+
+            if reason is not None:
+                cur.execute(
+                    "UPDATE platform_audit.outbox_executions "
+                    "SET status = 'refused', attempts = %s, last_fence = %s, "
+                    "failure_reason = %s, updated_at = now() WHERE outbox_id = %s",
+                    (int(attempts), fence, reason, outbox_id),
+                )
+                cur.execute(
+                    "UPDATE platform_audit.outbox SET status = 'acked' "
+                    "WHERE id = %s AND fence = %s AND worker_id = %s",
+                    (outbox_id, fence, worker_id),
+                )
+                self._audit_refusal(cur, incident_id or None, "worker_dispatch", actor,
+                                    idempotency_key, reason, "Revalidation refused before admission")
+                if stream_row is not None:
+                    self._append(cur, incident_id, run_id, actor, EventType.ACTION_REFUSED,
+                                 {"reason": reason, "outbox_id": outbox_id, "fence": fence,
+                                  "effect_key": effect_key, "kill_version": int(kill_version),
+                                  "simulated": True, "external_execution": False})
+                return OutboxAdmission("refused", outbox_id, incident_id, run_id, effect_key,
+                                       action_digest, bool(kill_enabled), int(kill_version),
+                                       int(attempts), reason, command_payload, actor)
+
+            cur.execute(
+                "UPDATE platform_audit.outbox_executions "
+                "SET status = 'admitted', admitted_at = now(), attempts = %s, "
+                "last_fence = %s, updated_at = now() WHERE outbox_id = %s",
+                (int(attempts), fence, outbox_id),
+            )
+            return OutboxAdmission("admitted", outbox_id, incident_id, run_id, effect_key,
+                                   action_digest, bool(kill_enabled), int(kill_version),
+                                   int(attempts), None, command_payload, actor)
+
+    def complete_outbox_execution(
+        self, outbox_id: str, fence: int, worker_id: str, *,
+        incident_id: str, run_id: str, actor: Actor,
+        final_status: str, event_type: EventType, event_payload: dict[str, Any],
+        failure_reason: str | None = None, provider_ref: str | None = None,
+        reconciled: bool = False, idempotency_key: str = "",
+    ) -> bool:
+        """Atomically ack fenced outbox row, update execution ledger, and append audit event."""
+        with _connect() as conn, conn.cursor() as cur:
+            cur.execute(
+                "UPDATE platform_audit.outbox SET status = 'acked' "
+                "WHERE id = %s AND fence = %s AND worker_id = %s "
+                "AND status = 'leased' AND lease_until > now() RETURNING id",
+                (outbox_id, fence, worker_id),
+            )
+            if cur.fetchone() is None:
+                return False
+            cur.execute(
+                "UPDATE platform_audit.outbox_executions "
+                "SET status = %s, last_fence = %s, failure_reason = %s, provider_ref = %s, "
+                "reconciled_at = CASE WHEN %s THEN now() ELSE reconciled_at END, "
+                "updated_at = now() WHERE outbox_id = %s",
+                (final_status, fence, failure_reason, provider_ref, reconciled, outbox_id),
+            )
+            if final_status in ("refused", "failed", "ambiguous"):
+                self._audit_refusal(cur, incident_id or None, "worker_execution", actor,
+                                    idempotency_key, failure_reason or final_status,
+                                    event_payload.get("detail"))
+            if incident_id:
+                self._append(cur, incident_id, run_id, actor, event_type, event_payload)
+            return True
+
+    def retry_outbox_execution(
+        self, outbox_id: str, fence: int, worker_id: str, *,
+        next_at: str, failure_reason: str, reset_admitted: bool = False,
+    ) -> bool:
+        """Atomically release fenced outbox row with backoff and update execution ledger."""
+        with _connect() as conn, conn.cursor() as cur:
+            cur.execute(
+                "UPDATE platform_audit.outbox SET status = 'pending', worker_id = NULL, "
+                "lease_until = NULL, next_at = %s::timestamptz "
+                "WHERE id = %s AND fence = %s AND worker_id = %s "
+                "AND status = 'leased' AND lease_until > now() RETURNING id",
+                (next_at, outbox_id, fence, worker_id),
+            )
+            if cur.fetchone() is None:
+                return False
+            cur.execute(
+                "UPDATE platform_audit.outbox_executions "
+                "SET status = 'retry_scheduled', last_fence = %s, failure_reason = %s, "
+                "admitted_at = CASE WHEN %s THEN NULL ELSE admitted_at END, "
+                "updated_at = now() WHERE outbox_id = %s",
+                (fence, failure_reason, reset_admitted, outbox_id),
+            )
+            return True
+
+    def record_worker_heartbeat(
+        self, worker_id: str, *, status: str = "running",
+        processed_delta: int = 0, failed_delta: int = 0, last_error: str | None = None,
+    ) -> None:
+        with _connect() as conn, conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO platform_audit.worker_heartbeats "
+                "(worker_id, status, processed_count, failed_count, last_error) "
+                "VALUES (%s, %s, %s, %s, %s) "
+                "ON CONFLICT (worker_id) DO UPDATE SET "
+                "last_heartbeat_at = now(), status = EXCLUDED.status, "
+                "processed_count = platform_audit.worker_heartbeats.processed_count + %s, "
+                "failed_count = platform_audit.worker_heartbeats.failed_count + %s, "
+                "last_error = COALESCE(EXCLUDED.last_error, platform_audit.worker_heartbeats.last_error)",
+                (worker_id, status, processed_delta, failed_delta, last_error,
+                 processed_delta, failed_delta),
+            )
+
+    def get_worker_health(self, stale_after_seconds: int = 30) -> dict[str, Any]:
+        with _connect() as conn, conn.cursor() as cur:
+            cur.execute(
+                "SELECT "
+                "count(*) FILTER (WHERE status = 'running' "
+                "  AND last_heartbeat_at > now() - make_interval(secs => %s)), "
+                "count(*) FILTER (WHERE status = 'running' "
+                "  AND last_heartbeat_at <= now() - make_interval(secs => %s)), "
+                "count(*) "
+                "FROM platform_audit.worker_heartbeats",
+                (stale_after_seconds, stale_after_seconds),
+            )
+            active, stale, total = (int(v) for v in cur.fetchone())
+            cur.execute(
+                "SELECT "
+                "count(*) FILTER (WHERE status = 'pending'), "
+                "count(*) FILTER (WHERE status = 'leased') "
+                "FROM platform_audit.outbox",
+            )
+            pending, leased = (int(v) for v in cur.fetchone())
+            cur.execute(
+                "SELECT "
+                "count(*) FILTER (WHERE status = 'failed'), "
+                "count(*) FILTER (WHERE status = 'ambiguous') "
+                "FROM platform_audit.outbox_executions",
+            )
+            failed, ambiguous = (int(v) for v in cur.fetchone())
+        worker_status = ("healthy" if active > 0 else "stale" if stale > 0 else "none")
+        return {
+            "worker_status": worker_status,
+            "workers_active": active,
+            "workers_stale": stale,
+            "workers_total": total,
+            "outbox_pending": pending,
+            "outbox_leased": leased,
+            "outbox_failed": failed,
+            "outbox_ambiguous": ambiguous,
+        }
 
 
 class MemoryAuthorization:
@@ -474,6 +819,18 @@ class MemoryAuthorization:
     def get_kill_state(self) -> dict[str, Any]:
         with self._lock:
             return {"kill_enabled": self.kill_enabled, "version": self.version}
+
+    def get_worker_health(self, stale_after_seconds: int = 30) -> dict[str, Any]:
+        return {
+            "worker_status": "disabled-in-memory",
+            "workers_active": 0,
+            "workers_stale": 0,
+            "workers_total": 0,
+            "outbox_pending": 0,
+            "outbox_leased": 0,
+            "outbox_failed": 0,
+            "outbox_ambiguous": 0,
+        }
 
     def kill(self, actor: Actor, enabled: bool, expected_version: int,
              idempotency_key: str = "", rationale: str = "") -> Outcome:

@@ -145,16 +145,22 @@ def test_kill_lifecycle_decision_and_refusal_are_durable():
                         "WHERE incident_id = %s AND idempotency_key = %s",
                         (incident_id, "effect-1"))
             assert cur.fetchone() == ("refused", "SAFETY_GUARD_UNAVAILABLE")
-            cur.execute("SELECT count(*) FROM platform_audit.outbox WHERE event_id IN "
+            cur.execute("SELECT count(*), count(*) FILTER (WHERE destination = 'remediation:simulated') "
+                        "FROM platform_audit.outbox WHERE event_id IN "
                         "(SELECT event_id FROM platform_audit.events WHERE stream_id = %s)",
                         (incident_id,))
-            assert cur.fetchone()[0] == 0
+            assert cur.fetchone() == (1, 1)
     finally:
         with _connect() as conn, conn.cursor() as cur:
             cur.execute("SELECT version FROM platform_audit.safety_control WHERE id = true")
             version = cur.fetchone()[0]
         ledger.kill(actor, True, version, f"{key}-kill-restore")
         with _connect() as conn, conn.cursor() as cur:
+            cur.execute("DELETE FROM platform_audit.outbox_executions WHERE incident_id = %s",
+                        (incident_id,))
+            cur.execute("DELETE FROM platform_audit.outbox WHERE event_id IN "
+                        "(SELECT event_id FROM platform_audit.events WHERE stream_id = %s)",
+                        (incident_id,))
             cur.execute("DELETE FROM platform_audit.refusal_audit WHERE incident_id = %s",
                         (incident_id,))
             cur.execute("DELETE FROM platform_audit.action_admissions WHERE incident_id = %s",
@@ -314,6 +320,11 @@ def test_stale_non_mutation_preconditions_l0_l3_invalidation_and_concurrency():
             version = cur.fetchone()[0]
         ledger.kill(lead, True, version, f"{key}-kill-restore")
         with _connect() as conn, conn.cursor() as cur:
+            cur.execute("DELETE FROM platform_audit.outbox_executions WHERE incident_id = %s",
+                        (incident_id,))
+            cur.execute("DELETE FROM platform_audit.outbox WHERE event_id IN "
+                        "(SELECT event_id FROM platform_audit.events WHERE stream_id = %s)",
+                        (incident_id,))
             cur.execute("DELETE FROM platform_audit.refusal_audit WHERE incident_id = %s",
                         (incident_id,))
             cur.execute("DELETE FROM platform_audit.action_admissions WHERE incident_id = %s",
