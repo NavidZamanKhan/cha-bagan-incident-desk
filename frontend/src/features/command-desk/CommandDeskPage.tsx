@@ -20,6 +20,8 @@ import { CauseSection } from "./components/sections/CauseSection.tsx";
 import { SafetySection } from "./components/sections/SafetySection.tsx";
 import { VerifySection } from "./components/sections/VerifySection.tsx";
 import { LearnSection } from "./components/sections/LearnSection.tsx";
+import { BriefRecommendationsSection } from "./components/sections/BriefRecommendationsSection.tsx";
+import { AnalyticsTopologySection } from "./components/sections/AnalyticsTopologySection.tsx";
 import { EvidenceDialog } from "./components/sections/EvidenceDialog.tsx";
 import { AiTrail } from "./components/rail/AiTrail.tsx";
 import { AutonomyCard } from "./components/rail/AutonomyCard.tsx";
@@ -119,6 +121,18 @@ export function CommandDeskPage({
               <BrokenSection incident={incident} />
               <CauseSection incident={incident} onOpenEvidence={setEvidenceRef} />
               <SafetySection incident={incident} onOpenApprovals={() => setControls("approvals")} />
+              <BriefRecommendationsSection
+                client={client}
+                incidentId={incident.incident_id}
+                version={incident.version}
+                onOpenEvidence={setEvidenceRef}
+              />
+              <AnalyticsTopologySection
+                client={client}
+                incidentId={incident.incident_id}
+                version={incident.version}
+                onOpenEvidence={setEvidenceRef}
+              />
               <VerifySection incident={incident} onOpenVerification={() => setControls("verify")} />
               <LearnSection onOpenReview={onNavigateSection ? () => onNavigateSection("review") : undefined} />
             </div>

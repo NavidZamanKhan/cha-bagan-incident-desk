@@ -422,3 +422,107 @@ export function validateInvestigateResponse(data: unknown): InvestigateResponse 
   expectArray(obj.steps, "investigate.steps");
   return obj as unknown as InvestigateResponse;
 }
+
+export function validateSyntheticCatalog(raw: unknown): import("./types.ts").SyntheticCatalog {
+  const obj = expectRecord(raw, "synthetic_catalog");
+  expectString(obj.provenance, "synthetic_catalog.provenance");
+  expectArray(obj.supported_services, "synthetic_catalog.supported_services");
+  expectArray(obj.mechanisms, "synthetic_catalog.mechanisms");
+  expectRecord(obj.limits, "synthetic_catalog.limits");
+  return obj as unknown as import("./types.ts").SyntheticCatalog;
+}
+
+export function validateSyntheticIncidentResponse(
+  raw: unknown,
+): import("./types.ts").SyntheticIncidentResponse {
+  const obj = expectRecord(raw, "synthetic_incident");
+  expectString(obj.id, "synthetic_incident.id");
+  expectString(obj.incident_id, "synthetic_incident.incident_id");
+  expectString(obj.provenance, "synthetic_incident.provenance");
+  expectBoolean(obj.provisional, "synthetic_incident.provisional");
+  return obj as unknown as import("./types.ts").SyntheticIncidentResponse;
+}
+
+export function validateIncidentBrief(raw: unknown): import("./types.ts").IncidentBrief {
+  const obj = expectRecord(raw, "incident_brief");
+  expectString(obj.incident_id, "incident_brief.incident_id");
+  expectString(obj.run_id, "incident_brief.run_id");
+  expectString(obj.problem, "incident_brief.problem");
+  expectString(obj.cause, "incident_brief.cause");
+  expectString(obj.next_action, "incident_brief.next_action");
+  expectString(obj.impact, "incident_brief.impact");
+  expectArray(obj.uncertainty, "incident_brief.uncertainty");
+  expectArray(obj.evidence_refs, "incident_brief.evidence_refs");
+  return obj as unknown as import("./types.ts").IncidentBrief;
+}
+
+export function validateIncidentRecommendations(
+  raw: unknown,
+): import("./types.ts").IncidentRecommendationsResponse {
+  const obj = expectRecord(raw, "recommendations");
+  expectString(obj.incident_id, "recommendations.incident_id");
+  expectBoolean(obj.real_remediation_enabled, "recommendations.real_remediation_enabled");
+  expectBoolean(obj.kill_switch_active, "recommendations.kill_switch_active");
+  expectEnum<AutonomyLevel>(obj.autonomy_level, AUTONOMY_LEVELS, "recommendations.autonomy_level");
+  expectArray(obj.recommendations, "recommendations.recommendations");
+  return obj as unknown as import("./types.ts").IncidentRecommendationsResponse;
+}
+
+export function validateIncidentAnalytics(raw: unknown): import("./types.ts").IncidentAnalytics {
+  const obj = expectRecord(raw, "analytics");
+  expectString(obj.incident_id, "analytics.incident_id");
+  expectString(obj.run_id, "analytics.run_id");
+  expectArray(obj.time_series, "analytics.time_series");
+  const topology = expectRecord(obj.topology, "analytics.topology");
+  expectArray(topology.nodes, "analytics.topology.nodes");
+  expectArray(topology.edges, "analytics.topology.edges");
+  expectArray(obj.gaps, "analytics.gaps");
+  return obj as unknown as import("./types.ts").IncidentAnalytics;
+}
+
+export function validateLearningDecision(
+  raw: unknown,
+): import("./types.ts").LearningDecisionResponse {
+  const obj = expectRecord(raw, "learning");
+  expectString(obj.incident_id, "learning.incident_id");
+  expectString(obj.run_id, "learning.run_id");
+  expectInteger(obj.incident_version, "learning.incident_version", 1);
+  if (obj.learning_review !== null) {
+    const review = expectRecord(obj.learning_review, "learning.learning_review");
+    expectBoolean(review.contradictory_evidence, "learning.contradictory_evidence");
+    for (const key of ["selected_ref", "correction_ref"]) {
+      if (review[key] !== null) expectString(review[key], `learning.${key}`);
+    }
+    expectArray(review.options, "learning.options").forEach((entry, index) => {
+      const path = `learning.options[${index}]`;
+      const option = expectRecord(entry, path);
+      for (const key of ["ref", "gap", "question"]) expectString(option[key], `${path}.${key}`);
+      expectArray(option.evidence_refs, `${path}.evidence_refs`)
+        .forEach((ref) => expectString(ref, `${path}.evidence_refs`));
+    });
+  }
+  return obj as unknown as import("./types.ts").LearningDecisionResponse;
+}
+
+export function validateReviewCorrection(raw: unknown): import("./types.ts").ReviewCorrection {
+  const obj = expectRecord(raw, "correction");
+  for (const key of ["id", "reviewer", "rationale", "valid_from", "feature_signature"]) {
+    expectString(obj[key], `correction.${key}`);
+  }
+  for (const key of ["before", "after", "scope"]) {
+    expectRecord(obj[key], `correction.${key}`);
+  }
+  expectInteger(obj.version, "correction.version", 1);
+  if (obj.supersedes !== null) expectString(obj.supersedes, "correction.supersedes");
+  expectArray(obj.evidence_refs, "correction.evidence_refs")
+    .forEach((ref, i) => expectString(ref, `correction.evidence_refs[${i}]`));
+  return obj as unknown as import("./types.ts").ReviewCorrection;
+}
+
+export function validateCorrectionsPage(
+  raw: unknown,
+): import("./types.ts").PageResponse<import("./types.ts").CorrectionItem> {
+  const obj = expectRecord(raw, "corrections");
+  expectArray(obj.items, "corrections.items");
+  return obj as unknown as import("./types.ts").PageResponse<import("./types.ts").CorrectionItem>;
+}

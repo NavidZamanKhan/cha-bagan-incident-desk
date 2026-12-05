@@ -10,6 +10,7 @@ import { ReportSummary } from "./components/ReportSummary.tsx";
 import { CauseAndActions } from "./components/CauseAndActions.tsx";
 import { HistoryTimeline } from "./components/HistoryTimeline.tsx";
 import { CalibrationCard } from "./components/CalibrationCard.tsx";
+import { LearningCorrectionsCard } from "./components/LearningCorrectionsCard.tsx";
 
 /** After an incident: the report, the full history, and how trustworthy the AI has been. */
 export function ReviewPage({ client, mode, incidents, selectedIncidentId, onSelectIncident }: ReviewLearningPageProps) {
@@ -94,6 +95,13 @@ export function ReviewPage({ client, mode, incidents, selectedIncidentId, onSele
               error={review.evaluationError}
               unavailableReason={review.evaluationUnavailableReason}
             />
+            {incident ? (
+              <LearningCorrectionsCard
+                client={client}
+                incidentId={incident.incident_id}
+                incidentVersion={incident.version}
+              />
+            ) : null}
           </div>
         </div>
       )}
