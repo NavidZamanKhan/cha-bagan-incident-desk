@@ -58,6 +58,14 @@ def test_deployed_storage_fails_closed(monkeypatch):
         create_app()
 
 
+def test_explicit_local_memory_with_postgres_config_is_not_a_fallback(monkeypatch):
+    monkeypatch.setenv("CHA_BAGAN_PG_DSN", "postgresql://example.test/demo?sslmode=require")
+    monkeypatch.setenv("CHA_BAGAN_STORE_BACKEND", "memory")
+    monkeypatch.setenv("CHA_BAGAN_DEPLOYMENT_MODE", "local")
+    monkeypatch.delenv("RENDER", raising=False)
+    assert create_app().state.store_mode == "non-durable-memory"
+
+
 def test_external_postgres_requires_tls(monkeypatch):
     monkeypatch.delenv("CHA_BAGAN_PG_PASSWORD_FILE", raising=False)
     monkeypatch.setenv("CHA_BAGAN_PG_DSN", "postgresql://example.test/demo")

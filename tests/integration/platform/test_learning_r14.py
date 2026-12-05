@@ -25,7 +25,6 @@ from backend.application.sli_bridge import build_signals_sli_callables
 from backend.contracts import Queries
 from backend.intelligence.evidence.correlator import correlate
 
-
 DATASET = "corrected/scenario-A.compact.json"
 
 
@@ -120,7 +119,7 @@ def test_correction_persists_across_api_process_restarts(tmp_path, review_databa
         preferred = next(option for option in review["options"] if option["gap"] == "TRACE_NOT_FOUND")
         assert preferred != baseline
         history_url = f"/api/v1/history/{first_id}"
-        before = client.get(history_url).json()["items"]
+        before = client.get(history_url, headers={"Authorization": f"Bearer {token}"}).json()["items"]
         body = {"before_ref": baseline["ref"], "after_ref": preferred["ref"],
                 "rationale": "The missing request trace leaves the error mechanism unresolved.",
                 "evidence_refs": preferred["evidence_refs"]}
@@ -139,7 +138,7 @@ def test_correction_persists_across_api_process_restarts(tmp_path, review_databa
         assert duplicate.status_code == 201 and duplicate.json() == correction
         conflict = client.post(endpoint, json={**body, "rationale": "Different request"}, headers=headers)
         assert conflict.status_code == 409
-        after = client.get(history_url).json()["items"]
+        after = client.get(history_url, headers={"Authorization": f"Bearer {token}"}).json()["items"]
         assert [event for event in after if event["event_id"] != correction["id"]] == before
         assert len(after) == len(before) + 1
 
@@ -151,13 +150,15 @@ def test_correction_persists_across_api_process_restarts(tmp_path, review_databa
         assert set(correction["evidence_refs"]).issubset(pir["evidence_refs"])
         assert pir["verification"] is None
         second_id = replay(client)
-        result = client.post(f"/api/v1/incidents/{second_id}/investigate", timeout=25)
+        result = client.post(f"/api/v1/incidents/{second_id}/investigate",
+                             headers={"Authorization": f"Bearer {token}"}, timeout=25)
         assert result.status_code == 200, result.text
         later = result.json()["learning_review"]
         assert later["correction_ref"] == correction["id"]
         assert later["selected_ref"] != later["baseline_ref"]
         assert next(item for item in later["options"] if item["ref"] == later["selected_ref"])["gap"] == preferred["gap"]
-        later_events = client.get(f"/api/v1/history/{second_id}").json()["items"]
+        later_events = client.get(f"/api/v1/history/{second_id}",
+                                  headers={"Authorization": f"Bearer {token}"}).json()["items"]
         reuse = [event for event in later_events if event["event_type"] == "correction_reused"]
         assert len(reuse) == 1
         assert reuse[0]["payload"]["correction_ref"] == correction["id"]

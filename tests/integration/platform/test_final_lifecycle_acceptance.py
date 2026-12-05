@@ -1,11 +1,15 @@
 """Final lifecycle acceptance gate against the authenticated PostgreSQL app.
 
-The positive path is blocked until the approved G1 intake, attribution and
-planner are merged. A fixture replay is never substituted for generated intake.
+Generated G1 intake and canonical planning are present. The positive path
+remains blocked by unavailable approved attribution and independent simulated
+post-fix verification. Fixture replay never substitutes for generated intake.
 """
 
 from __future__ import annotations
 
+import hashlib
+import json
+import secrets
 from uuid import uuid4
 
 import pytest
@@ -65,7 +69,7 @@ def _cleanup(incident_id: str, intake_key: str) -> None:
                     (f"{intake_key}%",))
 
 
-def test_generated_lifecycle_acceptance_is_explicitly_blocked_until_merged(monkeypatch):
+def test_generated_lifecycle_acceptance_is_explicitly_blocked_until_merged(monkeypatch, tmp_path):
     """A green fixture or injected-stage test is not a G1-to-PIR acceptance pass.
 
     Required continuation after approved merges: G1 authenticated generation;
@@ -77,8 +81,20 @@ def test_generated_lifecycle_acceptance_is_explicitly_blocked_until_merged(monke
     """
     monkeypatch.setenv("CHA_BAGAN_STORE_BACKEND", "postgres")
     monkeypatch.setenv("CHA_BAGAN_PIPELINE_PROFILE", "signals_real")
+    lead = Actor(f"lifecycle-lead-{uuid4().hex}", ActorRole.SRE_LEAD)
+    token = secrets.token_urlsafe(48)
+    principals = tmp_path / "principals.json"
+    principals.write_text(json.dumps({"principals": [{
+        "subject": lead.subject, "role": lead.role.value,
+        "token_sha256": hashlib.sha256(token.encode()).hexdigest(),
+    }]}), encoding="utf-8")
+    monkeypatch.setenv("CHA_BAGAN_AUTH_PRINCIPALS_FILE", str(principals))
     _install_schema()
-    client, lead = _app()
+    client = TestClient(create_app())
+    headers = {"Authorization": f"Bearer {token}"}
+    assert client.post("/api/v1/session", headers=headers).json() == {
+        "subject": lead.subject, "role": lead.role.value,
+    }
     routes = {route.path for route in client.app.routes}
     assert "/api/v1/runs" in routes
     if "/api/v1/synthetic/incidents" not in routes:
@@ -93,13 +109,13 @@ def test_generated_lifecycle_acceptance_is_explicitly_blocked_until_merged(monke
             "failure_rate": 0.14,
             "duration_s": 300,
             "seed": 888,
-        }, headers={"Idempotency-Key": key})
+        }, headers={**headers, "Idempotency-Key": key})
         assert response.status_code == 202, response.text
         generated = response.json()
         incident_id = generated["incident_id"]
         assert generated["provenance"] == "synthetic_generated"
         assert generated["store_mode"] == "postgres"
-        events = client.get(f"/api/v1/history/{incident_id}").json()["items"]
+        events = client.get(f"/api/v1/history/{incident_id}", headers=headers).json()["items"]
         assert any(event["payload"].get("stage") == "observe" for event in events)
         assert any(event["payload"].get("stage") == "correlate" for event in events)
         assert any(event["payload"].get("stage") == "impact" for event in events)

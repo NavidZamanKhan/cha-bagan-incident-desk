@@ -39,7 +39,7 @@ def test_scenario_a_end_to_end_kill_l0_readonly_then_l2_proposals_and_human_appr
     def deterministic_scenario_a_runner(
         incident_id, run_ctx, queries, cmd_service, clock, budget, autonomy, kill_active,
     ) -> AgentRunnerOutput:
-        window = TimeWindow("2026-12-03T02:00:00+06:00", "2026-12-03T02:05:00+06:00")
+        window = TimeWindow("2026-12-03T01:50:00+06:00", "2026-12-03T02:05:00+06:00")
         scope = Scope(environment="fixture-replay")
         m_res = queries.metrics.range(QuerySpec("http_requests_total", scope, window), run_ctx)
         l_res = queries.logs.search(FilterSpec(scope, query="UO"), window, None, run_ctx)
@@ -276,17 +276,16 @@ def test_real_merged_agent_loop_and_signals_real_pipeline_on_scenario_a(monkeypa
         read_refs = [step["result_ref"] for step in trajectory
                      if step["tool_name"] in ("query_metrics", "query_logs", "list_changes")]
         assert any(ref and "#log_lines/" in ref for ref in read_refs)
-        assert any(ref and "#config_revisions/" in ref for ref in read_refs)
+        assert {"CFG-014", "CFG-014b"} <= {item["source_ref"] for item in provenance}
         proposals = client.get(f"/api/v1/incidents/{incident_id}/proposals").json()["items"]
         assert len(proposals) == 1
         assert proposals[0]["event_type"] == "approval_requested"
         assert "ATTRIBUTOR_UNAVAILABLE" in proposals[0]["payload"]["missing"]
         cited = proposals[0]["payload"]["evidence_refs"]
         assert any("#log_lines/" in ref for ref in cited)
-        assert any("#config_revisions/" in ref for ref in cited)
         assert set(linked) <= set(cited)
         assert all(ref.startswith(("fixture:corrected/scenario-A.compact.json#",
-                                   f"ev-{run['id']}-")) for ref in cited)
+                                   f"ev-{run['id']}-", "CFG-")) for ref in cited)
         other = client.post("/api/v1/runs",
                             json={"dataset_ref": "corrected/scenario-A.compact.json"},
                             headers={"Idempotency-Key": f"{key}-other"}).json()

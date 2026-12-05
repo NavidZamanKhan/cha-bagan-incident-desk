@@ -333,9 +333,7 @@ def create_app(
     if backend not in ("postgres", "memory"):
         raise ValueError(f"Unknown audit store backend: {backend}")
     if backend == "postgres" and not configured_pg:
-        raise ValueError("PostgreSQL mode requires CHA_BAGAN_PG_DSN or password file")
-    if configured_pg and backend != "postgres":
-        raise ValueError("Configured PostgreSQL cannot fall back to memory")
+        raise ValueError("PostgreSQL mode requires CHA_BAGAN_PG_PASSWORD_FILE or CHA_BAGAN_PG_DSN")
     if (os.getenv("CHA_BAGAN_DEPLOYMENT_MODE") in ("render", "isolated-demo")
             or os.getenv("RENDER") == "true") and backend != "postgres":
         raise ValueError("Deployed platform requires PostgreSQL")
