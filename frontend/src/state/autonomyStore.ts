@@ -408,7 +408,10 @@ export class TrajectoryController {
     }
   }
 
-  async investigate(targetIncidentId?: string): Promise<InvestigateResponse | null> {
+  async investigate(
+    targetIncidentId?: string,
+    request?: import("../api/types.ts").InvestigateRequest,
+  ): Promise<InvestigateResponse | null> {
     if (this.disposed) {
       return null;
     }
@@ -436,7 +439,10 @@ export class TrajectoryController {
 
     try {
       // Strictly single-attempt bounded investigation dispatch.
-      const result = await client.investigateIncident(id, { signal: ac.signal });
+      const result = await client.investigateIncident(id, request, {
+        signal: ac.signal,
+        timeoutMs: 60_000,
+      });
       if (
         this.disposed ||
         epoch !== this.contextEpoch ||

@@ -10,9 +10,9 @@ from backend.contracts.models import (
 from backend.contracts.validation import canonical_payload_digest
 from backend.domain.safety.chain import evaluate_guards
 
-LADDER_ORDER: tuple[RecoveryLadder, ...] = tuple(RecoveryLadder)
+LADDER_ORDER: tuple[RecoveryLadder, ...] = tuple(RecoveryLadder) 
 NON_MUTATING = {ActionOperation.ESCALATE, ActionOperation.REQUEST_REVIEW}
-GIT_REMEDIATION = {ActionOperation.OPEN_REVERT_PR}
+GIT_REMEDIATION = {ActionOperation.OPEN_REVERT_PR}  
 
 def ladder_rank(level: RecoveryLadder) -> int:
     return LADDER_ORDER.index(level)
@@ -89,7 +89,7 @@ def merge_candidates(base: list[PlannedAction], extra: tuple[PlannedAction, ...]
         if key not in seen:
             seen.add(key)
             merged.append(a)
-    return sorted(merged, key=lambda a: ladder_rank(a.ladder_level))
+    return sorted(merged, key=lambda a: ladder_rank(a.ladder_level))  
 
 def needs_approval(action: PlannedAction, outcome: GuardOutcome) -> bool:
     if action.operation in NON_MUTATING:

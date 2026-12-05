@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import type { GuardTrace, TrajectoryStep } from "../api/index.ts";
+import type { GuardTrace, InvestigateFocus, InvestigateResponse, TrajectoryStep } from "../api/index.ts";
 import {
   TrajectoryController,
   createInitialTrajectoryState,
@@ -185,6 +185,59 @@ function TrajectoryStepCard({ step, onInspect }: { step: TrajectoryStep; onInspe
   );
 }
 
+function classifyInvestigationOutcome(
+  inv: InvestigateResponse,
+  steps: TrajectoryStep[],
+): { label: string; tone: BadgeTone; detail: string } {
+  const stop = (inv.stop_reason || "").toLowerCase();
+  const hasStepError = steps.some((s) => Boolean(s.error));
+  if (
+    stop.includes("refuse") ||
+    stop.includes("malformed") ||
+    stop.includes("kill") ||
+    stop.includes("error") ||
+    (hasStepError && stop !== "completed")
+  ) {
+    return {
+      label: "Guardrail / Model Refusal",
+      tone: "critical",
+      detail: `Investigation halted (${inv.stop_reason}). Rejected model output or guard refusal is never treated as a completed investigation.`,
+    };
+  }
+  if (inv.fallback_used) {
+    return {
+      label: "Deterministic Fallback",
+      tone: "warning",
+      detail: "Model provider was unavailable or declined; deterministic fallback reasoning was used.",
+    };
+  }
+  if (inv.reasoning_adapter?.startsWith("llm:") && stop === "completed") {
+    return {
+      label: "Genuine AI Reasoning",
+      tone: "success",
+      detail: `Completed with live model reasoning (${inv.reasoning_model ?? inv.reasoning_adapter}).`,
+    };
+  }
+  return {
+    label: `Bounded Stop (${inv.stop_reason})`,
+    tone: "info",
+    detail: `Investigation ended with stop reason: ${inv.stop_reason}.`,
+  };
+}
+
+function sumNullableStepMetric(steps: TrajectoryStep[], key: "input_tokens" | "output_tokens" | "duration_ms"): number | null {
+  let found = false;
+  let total = 0;
+  for (const s of steps) {
+    const val = s[key];
+    if (typeof val === "number" && Number.isFinite(val)) {
+      total += val;
+      found = true;
+    }
+  }
+  return found ? total : null;
+}
+
 export function TrajectoryPanel({
   client,
   mode,
@@ -197,6 +250,8 @@ export function TrajectoryPanel({
   onCompleteRef.current = onInvestigationComplete;
 
   const [state, setState] = useState<TrajectoryState>(() => createInitialTrajectoryState());
+  const [question, setQuestion] = useState("");
+  const [focus, setFocus] = useState<InvestigateFocus>("all");
 
   useEffect(() => {
     const controller = new TrajectoryController(client, mode, incidentId);
@@ -226,13 +281,20 @@ export function TrajectoryPanel({
     if (!controller || controller.isDisposed() || state.investigating) {
       return;
     }
-    const result = await controller.investigate(incidentId);
+    const result = await controller.investigate(incidentId, {
+      question: question.trim() || null,
+      focus,
+    });
     if (result !== null) {
       onCompleteRef.current?.();
     }
   };
 
   const lastInv = state.lastInvestigation;
+  const totalInTokens = sumNullableStepMetric(state.steps, "input_tokens");
+  const totalOutTokens = sumNullableStepMetric(state.steps, "output_tokens");
+  const totalDurationMs = sumNullableStepMetric(state.steps, "duration_ms");
+  const outcome = lastInv ? classifyInvestigationOutcome(lastInv, state.steps) : null;
 
   return (
     <section
@@ -270,6 +332,34 @@ export function TrajectoryPanel({
         </div>
       </div>
 
+      <div className="f6-investigation-controls" style={{ display: "flex", flexWrap: "wrap", gap: "0.75rem", marginBottom: "0.75rem" }}>
+        <label style={{ flex: "1 1 260px", display: "flex", flexDirection: "column", gap: "0.25rem", fontSize: "13px" }}>
+          <span>Operator question (optional)</span>
+          <input
+            type="text"
+            maxLength={500}
+            value={question}
+            onChange={(e) => setQuestion(e.target.value)}
+            placeholder="e.g. Which downstream change correlates with the p95 latency spike?"
+            className="h-9 rounded-lg border border-input bg-background px-2.5 text-[13px]"
+          />
+        </label>
+        <label style={{ flex: "0 0 160px", display: "flex", flexDirection: "column", gap: "0.25rem", fontSize: "13px" }}>
+          <span>Evidence focus</span>
+          <select
+            value={focus}
+            onChange={(e) => setFocus(e.target.value as InvestigateFocus)}
+            className="h-9 rounded-lg border border-input bg-background px-2.5 text-[13px]"
+          >
+            <option value="all">All signals</option>
+            <option value="metrics">Metrics</option>
+            <option value="logs">Logs</option>
+            <option value="traces">Traces</option>
+            <option value="changes">Changes</option>
+          </select>
+        </label>
+      </div>
+
       {state.investigateUnavailableReason ? (
         <DegradedBadge
           status="Bounded Investigation Unavailable"
@@ -290,11 +380,12 @@ export function TrajectoryPanel({
         />
       ) : null}
 
-      {lastInv ? (
+      {lastInv && outcome ? (
         <div className="f6-investigation-summary" role="status">
           <div className="f6-investigation-summary-head">
             <strong>Last Bounded Investigation Result</strong>
             <div className="f6-investigation-badges">
+              <StatusBadge label={outcome.label} tone={outcome.tone} />
               <StatusBadge
                 label={lastInv.stop_reason}
                 prefix="Stop"
@@ -318,11 +409,29 @@ export function TrajectoryPanel({
             </div>
           </div>
 
+          <p style={{ margin: "0.4rem 0 0.65rem", fontSize: "13px" }}>{outcome.detail}</p>
+
           <div className="kv-list">
+            <div className="kv-row">
+              <span className="kv-label">Reasoning Adapter / Model</span>
+              <span className="kv-value mono">
+                {formatNullableText(lastInv.reasoning_adapter)} / {formatNullableText(lastInv.reasoning_model)}
+              </span>
+            </div>
+            <div className="kv-row">
+              <span className="kv-label">Fallback Used</span>
+              <span className="kv-value mono">{String(Boolean(lastInv.fallback_used))}</span>
+            </div>
             <div className="kv-row">
               <span className="kv-label">Trajectory Steps Persisted</span>
               <span className="kv-value mono tabular-nums">
                 {formatNullableMetric(lastInv.trajectory_count)}
+              </span>
+            </div>
+            <div className="kv-row">
+              <span className="kv-label">Tokens (In / Out) &amp; Duration</span>
+              <span className="kv-value mono tabular-nums">
+                {formatNullableMetric(totalInTokens)} / {formatNullableMetric(totalOutTokens)} · {formatNullableMetric(totalDurationMs, " ms")}
               </span>
             </div>
             <div className="kv-row">
@@ -338,6 +447,19 @@ export function TrajectoryPanel({
               </span>
             </div>
           </div>
+
+          {lastInv.causal_explanation && outcome.tone !== "critical" ? (
+            <div style={{ marginTop: "0.75rem", padding: "0.65rem 0.8rem", borderRadius: "8px", background: "var(--secondary, #f4f4f5)" }}>
+              <div className="f6-sub-label">Causal Explanation</div>
+              <p style={{ margin: "0.25rem 0 0", fontSize: "13px", lineHeight: 1.5 }}>{lastInv.causal_explanation}</p>
+            </div>
+          ) : null}
+
+          {lastInv.provider_failures && lastInv.provider_failures.length > 0 ? (
+            <div className="f6-step-error" style={{ marginTop: "0.65rem" }}>
+              <strong>Provider Failures:</strong> {lastInv.provider_failures.join("; ")}
+            </div>
+          ) : null}
 
           <p className="f6-safety-disclosure mono">
             real_remediation_enabled: {String(lastInv.real_remediation_enabled)} —{" "}

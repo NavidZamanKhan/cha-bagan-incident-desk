@@ -387,3 +387,51 @@ def test_guardrails_reject_spoofed_llm_output_and_l0_blocks_proposals() -> None:
     assert res["stop_reason"] == "guard_refused"
     assert res["proposal_refs"] == []
     assert res["real_remediation_enabled"] is False
+
+
+def test_llm_prompt_dynamically_includes_only_allowlisted_tool_schemas() -> None:
+    """Prompt payload dynamically reflects canonical ToolRegistry specs strictly for allowed_tools."""
+    from backend.adapters.reasoning.llm_adapter import _build_redacted_messages
+    from backend.contracts import ObservationDigest, RunContext, Scope
+    from backend.intelligence.agent.tools import DEFAULT_TOOL_SPECS, describe_tool_schemas
+
+    allowed = ("query_metrics", "query_logs", "list_changes")
+    schemas = describe_tool_schemas(allowed)
+    assert set(schemas.keys()) == set(allowed)
+    assert "open_revert_pr" not in schemas
+    assert schemas["list_changes"]["required_args"] == sorted(DEFAULT_TOOL_SPECS["list_changes"].required_args)
+    assert "gitops" in schemas["list_changes"]["arg_types"]["sources"]
+    assert schemas["query_metrics"]["required_args"] == ["metric_name"]
+    assert schemas["query_logs"]["required_args"] == ["query"]
+
+    obs = ObservationDigest(
+        incident_id="inc-schema",
+        run_id="run-schema",
+        step_index=0,
+        summary="SLI burn elevated",
+        evidence_refs=("ev-1",),
+        gaps=(),
+    )
+    ctx = RunContext(
+        run_id="run-schema",
+        scope=Scope(environment="synthetic-generated", service="payments-api"),
+        as_of="2026-01-15T02:05:00+00:00",
+        config_version="v1",
+        adapter_profile="synthetic-generated",
+        correlation_id="inc-schema",
+    )
+    msgs = _build_redacted_messages(obs, allowed, (), ctx)
+    payload = json.loads(msgs[1]["content"])
+    assert set(payload["tool_schemas"].keys()) == set(allowed)
+    assert "open_revert_pr" not in payload["tool_schemas"]
+    assert "Never add extra keys such as 'service' to arguments" in msgs[0]["content"]
+
+    from backend.adapters.reasoning.llm_adapter import _build_gemini_response_json_schema
+
+    gschema = _build_gemini_response_json_schema(allowed)
+    assert "oneOf" in gschema and len(gschema["oneOf"]) == len(allowed) + 1
+    tool_branches = [b for b in gschema["oneOf"] if b["properties"]["action"]["enum"] == ["tool_call"]]
+    assert {b["properties"]["tool_name"]["enum"][0] for b in tool_branches} == set(allowed)
+    list_branch = next(b for b in tool_branches if b["properties"]["tool_name"]["enum"] == ["list_changes"])
+    assert list_branch["properties"]["arguments"]["required"] == ["sources"]
+    assert list_branch["properties"]["arguments"]["additionalProperties"] is False

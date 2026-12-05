@@ -17,9 +17,14 @@ export function CauseSection({ incident, onOpenEvidence }: CauseSectionProps) {
   const candidate = topCandidate(incident);
   const changes = configChanges(candidate);
   // Clickable proof = evidence IDs on the changed fields and on the attribution findings.
+  // Evidence IDs look like "mock-ev-A-met" or "ev:..."; free-text reasons do not contain spaces-free ids.
+  const isRef = (s: string) => !/\s/.test(s) && s.length <= 200;
+  const supportRefs = candidate?.support.filter(isRef) ?? [];
+  const supportText = candidate?.support.filter((s) => !isRef(s)) ?? [];
   const proof = [...new Set([
     ...(candidate?.fields.flatMap((f) => f.evidence_refs) ?? []),
     ...(attribution?.findings.flatMap((f) => f.evidence_refs) ?? []),
+    ...supportRefs,
   ])];
   const service = incident.scope.service;
 
@@ -69,11 +74,11 @@ export function CauseSection({ incident, onOpenEvidence }: CauseSectionProps) {
               )}
             </div>
             <div>
-              {candidate.support.length > 0 ? (
+              {supportText.length > 0 ? (
                 <>
                   <h3 className="mb-1.5 text-sm font-semibold">Supports this cause</h3>
                   <ul className="mb-3 flex flex-col gap-1.5 text-muted-foreground">
-                    {candidate.support.map((s) => <li key={s} className="break-words">{s}</li>)}
+                    {supportText.map((s) => <li key={s} className="break-words">{s}</li>)}
                   </ul>
                 </>
               ) : null}

@@ -6,7 +6,7 @@ import { StateMessage } from "@/features/command-desk/components/shared/StateMes
 import { ScenarioList } from "./components/ScenarioList.tsx";
 import { ScenarioDetail } from "./components/ScenarioDetail.tsx";
 import { RunResult } from "./components/RunResult.tsx";
-import { GeneratorNotice } from "./components/GeneratorNotice.tsx";
+import { SyntheticGeneratorCard } from "./components/SyntheticGeneratorCard.tsx";
 
 /** Pick a scenario, run it, watch the result. Launch and polling use the existing tested launcher. */
 export function RunScenarioPage({ client, mode, onOpenIncident }: ScenariosPageProps) {
@@ -61,7 +61,7 @@ export function RunScenarioPage({ client, mode, onOpenIncident }: ScenariosPageP
                 onRetryLaunch={() => void retryLastLaunch()}
               />
             </div>
-            <GeneratorNotice />
+            <SyntheticGeneratorCard client={client} mode={mode} onOpenIncident={onOpenIncident} />
           </div>
         </div>
       ) : null}
