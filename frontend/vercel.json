@@ -1,0 +1,11 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "buildCommand": "npm run build",
+  "outputDirectory": "dist",
+  "rewrites": [
+    { "source": "/api/v1/:path*", "destination": "/api/proxy?__path=api/v1/:path*" },
+    { "source": "/readyz", "destination": "/api/proxy?__path=readyz" },
+    { "source": "/livez", "destination": "/api/proxy?__path=livez" },
+    { "source": "/((?!api/).*)", "destination": "/index.html" }
+  ]
+}
