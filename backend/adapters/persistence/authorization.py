@@ -44,6 +44,43 @@ def _normalize_expires_at(value: Any) -> str | None:
     return parsed.astimezone(UTC).isoformat()
 
 
+def _approved_plan_action_digests(payload: dict[str, Any]) -> tuple[str, ...]:
+    """Bind a canonical plan approval to exact ActionRequest payloads only."""
+    actions = payload.get("actions")
+    plan = payload.get("plan")
+    revision = payload.get("target_revision")
+    if (not isinstance(actions, list) or not actions or not isinstance(plan, dict)
+            or not isinstance(revision, str) or not revision
+            or payload.get("snapshot_target") is None
+            or payload.get("action_digest") != canonical_payload_digest(actions)
+            or plan.get("actions") != actions
+            or plan.get("plan_id") != payload.get("plan_id")
+            or plan.get("version") != payload.get("plan_version")):
+        return ()
+    result: list[str] = []
+    for action in actions:
+        if (not isinstance(action, dict)
+                or action.get("target") != payload["snapshot_target"]
+                or not isinstance(action.get("args"), dict)
+                or not isinstance(action.get("evidence_refs"), list)
+                or not action.get("evidence_refs")):
+            continue
+        request = {
+            "plan_id": payload["plan_id"],
+            "plan_version": payload["plan_version"],
+            "action_id": action.get("id"),
+            "target": action["target"],
+            "operation": action.get("operation"),
+            "args": action["args"],
+            "target_revision": revision,
+            "policy_version": plan.get("policy_version"),
+            "evidence_refs": action["evidence_refs"],
+        }
+        if all(request.get(key) for key in ("action_id", "operation", "policy_version")):
+            result.append(canonical_payload_digest(request))
+    return tuple(dict.fromkeys(result))
+
+
 _SIMULATED_DESTINATION = "remediation:simulated"
 
 # Only domain/plan/evidence/policy/control changes invalidate an existing approval.
@@ -306,12 +343,14 @@ class PostgresAuthorization:
                 return Outcome(f"cmd-{uuid4()}", ReceiptStatus.REFUSED,
                                error="STALE_VERSION", detail="Incident version changed")
             if decision == "approve":
-                cur.execute("SELECT 1 FROM platform_audit.events WHERE stream_id = %s "
+                cur.execute("SELECT body->'payload' FROM platform_audit.events WHERE stream_id = %s "
                             "AND body->>'event_type' = 'plan_proposed' "
                             "AND body->'payload'->>'action_digest' = %s "
-                            "AND (body->'payload'->>'plan_version')::bigint = %s LIMIT 1",
+                            "AND (body->'payload'->>'plan_version')::bigint = %s "
+                            "ORDER BY stream_version DESC LIMIT 1",
                             (incident_id, digest, plan_version))
-                if cur.fetchone() is None:
+                plan_row = cur.fetchone()
+                if plan_row is None:
                     self._audit_refusal(cur, incident_id, "decision", actor, idempotency_key,
                                         "APPROVAL_REQUIRED", "Matching plan unavailable")
                     return Outcome(f"cmd-{uuid4()}", ReceiptStatus.REFUSED,
@@ -325,7 +364,7 @@ class PostgresAuthorization:
                                     "plan_version": plan_version,
                                     "expected_version": expected_version,
                                     "rationale": payload.get("rationale", "")})
-            if decision in ("edit", "correct"):
+            if decision != "approve":
                 cur.execute("UPDATE platform_audit.safety_decisions SET decision = 'invalidated' "
                             "WHERE incident_id = %s AND decision = 'approve'",
                             (incident_id,))
@@ -339,6 +378,18 @@ class PostgresAuthorization:
                         "expires_at = EXCLUDED.expires_at",
                         (incident_id, digest, plan_version, version, decision, actor.subject,
                          expires_at))
+            if decision == "approve":
+                for action_digest in _approved_plan_action_digests(plan_row[0]):
+                    cur.execute("INSERT INTO platform_audit.safety_decisions "
+                                "(incident_id, action_digest, plan_version, approved_incident_version, "
+                                "decision, actor_subject, expires_at) VALUES (%s,%s,%s,%s,%s,%s,%s) "
+                                "ON CONFLICT (incident_id, action_digest) DO UPDATE SET "
+                                "plan_version = EXCLUDED.plan_version, "
+                                "approved_incident_version = EXCLUDED.approved_incident_version, "
+                                "decision = EXCLUDED.decision, actor_subject = EXCLUDED.actor_subject, "
+                                "expires_at = EXCLUDED.expires_at",
+                                (incident_id, action_digest, plan_version, version,
+                                 decision, actor.subject, expires_at))
             self._remember(cur, scope, idempotency_key, command_digest, version)
             return Outcome(f"cmd-{uuid4()}", ReceiptStatus.APPLIED, version=version)
 

@@ -55,7 +55,7 @@ from backend.contracts import (
     TimeWindow,
     canonical_payload_digest,
 )
-from backend.domain.safety import plan_recovery
+from backend.domain.safety.plan import plan_recovery
 from backend.domain.signals.evaluation import evaluate_sli
 from backend.domain.signals.impact import measure_impact
 from backend.intelligence.evidence.correlator import correlate
