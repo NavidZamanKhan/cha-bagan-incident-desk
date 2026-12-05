@@ -1,0 +1,62 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 900" role="img" aria-label="Database relationships">
+    <defs><filter id="shadow" x="-20%" y="-20%" width="140%" height="150%"><feDropShadow dx="0" dy="6" stdDeviation="9" flood-color="#223451" flood-opacity=".08"/></filter>
+      <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0 L10 5 L0 10 Z" fill="#71869D"/></marker></defs>
+    <style>.title{font:700 38px 'Segoe UI',Arial,sans-serif;fill:#17283E}.subtitle{font:17px 'Segoe UI',Arial,sans-serif;fill:#5A7086}
+      .node-title{font:700 18px 'Segoe UI',Arial,sans-serif;fill:#192D42}.body{font:15px 'Segoe UI',Arial,sans-serif;fill:#52677D}
+      .badge{font:700 10px 'Segoe UI',Arial,sans-serif;text-transform:uppercase;letter-spacing:.2px}.note{font:15px 'Segoe UI',Arial,sans-serif;fill:#354B62}</style>
+    <rect width="1600" height="900" fill="#F5F8FC"/><rect x="0" y="0" width="1600" height="11" fill="#087F75"/>
+    <text x="55" y="65" class="title">Database relationships</text><text x="55" y="95" class="subtitle">platform_audit schema | authoritative PostgreSQL store | arrows show foreign-key or logical ownership</text>
+    <circle cx="1020" cy="53" r="6" fill="#087F75"/><text x="1032" y="58" class="subtitle">implemented</text><circle cx="1157" cy="53" r="6" fill="#3159A7"/><text x="1169" y="58" class="subtitle">simulated</text><circle cx="1294" cy="53" r="6" fill="#AD6B0D"/><text x="1306" y="58" class="subtitle">degraded</text><circle cx="1431" cy="53" r="6" fill="#B4454C"/><text x="1443" y="58" class="subtitle">unavailable</text>
+    <path d="M 330 192.5 C 365 192.5, 365 192.5, 400 192.5" fill="none" stroke="#71869D" stroke-width="2.5"  marker-end="url(#arrow)"/>
+<path d="M 680 192.5 C 722.5 192.5, 722.5 192.5, 765 192.5" fill="none" stroke="#71869D" stroke-width="2.5"  marker-end="url(#arrow)"/>
+<path d="M 1035 192.5 C 1072.5 192.5, 1072.5 192.5, 1110 192.5" fill="none" stroke="#71869D" stroke-width="2.5"  marker-end="url(#arrow)"/>
+<path d="M 680 192.5 C 680 297.5, 765 297.5, 765 402.5" fill="none" stroke="#B37B33" stroke-width="2.5" stroke-dasharray="8 7" marker-end="url(#arrow)"/>
+<path d="M 1035 402.5 C 1072.5 402.5, 1072.5 402.5, 1110 402.5" fill="none" stroke="#71869D" stroke-width="2.5"  marker-end="url(#arrow)"/>
+<path d="M 1035 627.5 C 1072.5 627.5, 1072.5 627.5, 1110 627.5" fill="none" stroke="#71869D" stroke-width="2.5"  marker-end="url(#arrow)"/>
+<path d="M 360 627.5 C 392.5 627.5, 392.5 627.5, 425 627.5" fill="none" stroke="#B37B33" stroke-width="2.5" stroke-dasharray="8 7" marker-end="url(#arrow)"/>
+<path d="M 205 245 C 205 295, 205 295, 205 345" fill="none" stroke="#B37B33" stroke-width="2.5" stroke-dasharray="8 7" marker-end="url(#arrow)"/><g><rect x="80" y="140" width="250" height="105" rx="16" fill="#FFFFFF" stroke="#D8E2EC" stroke-width="1.5" filter="url(#shadow)"/>
+      <rect x="80" y="140" width="7" height="105" rx="3" fill="#087F75"/>
+      <text x="99" y="172" class="node-title">streams</text>
+      <text x="99" y="200" class="body">stream_id PK</text><text x="99" y="220" class="body">version for optimistic CAS</text></g>
+<g><rect x="400" y="140" width="280" height="105" rx="16" fill="#FFFFFF" stroke="#D8E2EC" stroke-width="1.5" filter="url(#shadow)"/>
+      <rect x="400" y="140" width="7" height="105" rx="3" fill="#087F75"/>
+      <text x="419" y="172" class="node-title">events</text>
+      <text x="419" y="200" class="body">event_id PK; stream_id FK</text><text x="419" y="220" class="body">UNIQUE(stream_id, version)</text></g>
+<g><rect x="80" y="345" width="250" height="112" rx="16" fill="#FFFFFF" stroke="#D8E2EC" stroke-width="1.5" filter="url(#shadow)"/>
+      <rect x="80" y="345" width="7" height="112" rx="3" fill="#087F75"/>
+      <text x="99" y="377" class="node-title">reservations</text>
+      <text x="99" y="405" class="body">(scope_key, key) PK</text><text x="99" y="425" class="body">digest + original outcome</text></g>
+<g><rect x="765" y="140" width="270" height="105" rx="16" fill="#FFFFFF" stroke="#D8E2EC" stroke-width="1.5" filter="url(#shadow)"/>
+      <rect x="765" y="140" width="7" height="105" rx="3" fill="#087F75"/>
+      <text x="784" y="172" class="node-title">outbox</text>
+      <text x="784" y="200" class="body">event_id FK</text><text x="784" y="220" class="body">destination + delivery_key unique</text></g>
+<g><rect x="1110" y="140" width="340" height="105" rx="16" fill="#FFFFFF" stroke="#D8E2EC" stroke-width="1.5" filter="url(#shadow)"/>
+      <rect x="1110" y="140" width="7" height="105" rx="3" fill="#087F75"/>
+      <text x="1129" y="172" class="node-title">outbox_executions</text>
+      <text x="1129" y="200" class="body">outbox_id FK / PK</text><text x="1129" y="220" class="body">effect_key unique; fence</text></g>
+<g><rect x="80" y="570" width="280" height="115" rx="16" fill="#FFFFFF" stroke="#D8E2EC" stroke-width="1.5" filter="url(#shadow)"/>
+      <rect x="80" y="570" width="7" height="115" rx="3" fill="#087F75"/>
+      <text x="99" y="602" class="node-title">safety_control</text>
+      <text x="99" y="630" class="body">singleton kill + autonomy</text><text x="99" y="650" class="body">serializes admission</text></g>
+<g><rect x="425" y="570" width="280" height="115" rx="16" fill="#FFFFFF" stroke="#D8E2EC" stroke-width="1.5" filter="url(#shadow)"/>
+      <rect x="425" y="570" width="7" height="115" rx="3" fill="#087F75"/>
+      <text x="444" y="602" class="node-title">safety_decisions</text>
+      <text x="444" y="630" class="body">actor, digest, rationale</text><text x="444" y="650" class="body">action_admissions nearby</text></g>
+<g><rect x="765" y="345" width="270" height="115" rx="16" fill="#FFFFFF" stroke="#D8E2EC" stroke-width="1.5" filter="url(#shadow)"/>
+      <rect x="765" y="345" width="7" height="115" rx="3" fill="#087F75"/>
+      <text x="784" y="377" class="node-title">verifications</text>
+      <text x="784" y="405" class="body">action, telemetry, sync</text><text x="784" y="425" class="body">two verdicts + provenance</text></g>
+<g><rect x="1110" y="345" width="340" height="115" rx="16" fill="#FFFFFF" stroke="#D8E2EC" stroke-width="1.5" filter="url(#shadow)"/>
+      <rect x="1110" y="345" width="7" height="115" rx="3" fill="#087F75"/>
+      <text x="1129" y="377" class="node-title">incident_closures</text>
+      <text x="1129" y="405" class="body">verified_ref FK</text><text x="1129" y="425" class="body">trusted human closure</text></g>
+<g><rect x="765" y="570" width="270" height="115" rx="16" fill="#FFFFFF" stroke="#D8E2EC" stroke-width="1.5" filter="url(#shadow)"/>
+      <rect x="765" y="570" width="7" height="115" rx="3" fill="#087F75"/>
+      <text x="784" y="602" class="node-title">platform_alerts</text>
+      <text x="784" y="630" class="body">incident + code + active</text><text x="784" y="650" class="body">dead-man and SLO state</text></g>
+<g><rect x="1110" y="570" width="340" height="115" rx="16" fill="#FFFFFF" stroke="#D8E2EC" stroke-width="1.5" filter="url(#shadow)"/>
+      <rect x="1110" y="570" width="7" height="115" rx="3" fill="#087F75"/>
+      <text x="1129" y="602" class="node-title">notification_deliveries</text>
+      <text x="1129" y="630" class="body">alert_id FK</text><text x="1129" y="650" class="body">delivery key + receipt</text></g>
+    <rect x="55" y="815" width="1490" height="58" rx="13" fill="#E7EEF5"/><text x="73" y="850" class="note">Sagas and saga_steps persist separately; worker_heartbeats and deadman_heartbeats track platform liveness. Dashed arrows are logical references.</text>
+    </svg>

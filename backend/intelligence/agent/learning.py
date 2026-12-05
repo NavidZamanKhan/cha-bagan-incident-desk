@@ -6,10 +6,38 @@ Strict architectural boundary (AGENTS.md §3):
 - Never fabricates ground truth or coerces zero-denominator rates to 0.0.
 """
 
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 
-from backend.contracts import Correction, Precedents, Scope, Severity
+from backend.contracts import (
+    Attribution, Correction, EvidenceBundle, Precedents, Scope, Severity,
+    validate_attribution, validate_evidence_bundle,
+)
+
+
+def check_evidence_path(bundle: EvidenceBundle, attribution: Attribution | None = None) -> tuple[str, ...]:
+    """Check the correlator's provenance graph, including its gap references."""
+    errors = validate_evidence_bundle(bundle)
+    refs = {item.id for item in bundle.evidence}
+    if len(refs) != len(bundle.evidence):
+        errors.append("DUPLICATE_EVIDENCE_ID")
+    for item in bundle.evidence:
+        if (not all((item.id, item.source_ref, item.adapter))
+                or not re.fullmatch(r"[0-9a-f]{64}", item.raw_digest)):
+            errors.append(f"MISSING_EVIDENCE_PROVENANCE:{item.id}")
+    for gap in bundle.missing:
+        if not refs.issuperset(gap.related_refs):
+            errors.append(f"UNRESOLVED_GAP_REFERENCE:{gap.code}")
+    if attribution is not None:
+        errors.extend(validate_attribution(attribution, bundle))
+        for candidate in attribution.ranked_candidates.candidates:
+            citations = tuple(ref for finding in candidate.fields for ref in finding.evidence_refs)
+            citations += tuple(ref for feature in candidate.features for ref in feature.evidence_refs)
+            citations += tuple(ref for gap in candidate.missing for ref in gap.related_refs)
+            if not refs.issuperset(citations):
+                errors.append(f"UNRESOLVED_CANDIDATE_REFERENCE:{candidate.id}")
+    return tuple(errors)
 
 _SCOPE_MATCH_FIELDS: tuple[str, ...] = (
     "environment",
@@ -180,6 +208,7 @@ class LabelledRunOutcome:
     abstained: bool = False
     evidence_grounded: bool | None = None
     label_source: str | None = None
+    should_abstain: bool | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.run_id, str) or not self.run_id.strip():
@@ -214,6 +243,13 @@ class CalibrationMetrics:
     grounded_passes: int
     grounded_rate: float | None
     unlabelled_runs: int
+    attribution_precision_denominator: int
+    attribution_precision: float | None
+    labelled_abstentions: int
+    expected_abstentions: int
+    correct_abstentions: int
+    correct_abstention_rate: float | None
+    abstention_recall: float | None
 
 
 def compute_calibration(outcomes: Sequence[LabelledRunOutcome]) -> CalibrationMetrics:
@@ -244,6 +280,10 @@ def compute_calibration(outcomes: Sequence[LabelledRunOutcome]) -> CalibrationMe
     grounded_passes = 0
 
     unlabelled_runs = 0
+    attribution_precision_denominator = 0
+    labelled_abstentions = 0
+    expected_abstentions = 0
+    correct_abstentions = 0
 
     for outcome in outcomes:
         actual_cause = _normalize_token(outcome.actual_cause)
@@ -253,12 +293,21 @@ def compute_calibration(outcomes: Sequence[LabelledRunOutcome]) -> CalibrationMe
             outcome.actual_page is not None
             or actual_cause is not None
             or outcome.actual_severity is not None
+            or outcome.should_abstain is not None
         )
         if not has_actual_label:
             unlabelled_runs += 1
 
         if outcome.abstained:
             abstention_count += 1
+            if outcome.should_abstain is not None:
+                labelled_abstentions += 1
+                correct_abstentions += int(outcome.should_abstain)
+        if outcome.should_abstain is True:
+            expected_abstentions += 1
+        if (not outcome.abstained and predicted_cause is not None
+                and (actual_cause is not None or outcome.should_abstain is True)):
+            attribution_precision_denominator += 1
 
         if outcome.actual_page is not None and outcome.predicted_page is not None:
             labelled_page_runs += 1
@@ -332,4 +381,14 @@ def compute_calibration(outcomes: Sequence[LabelledRunOutcome]) -> CalibrationMe
         grounded_passes=grounded_passes,
         grounded_rate=grounded_rate,
         unlabelled_runs=unlabelled_runs,
+        attribution_precision_denominator=attribution_precision_denominator,
+        attribution_precision=(attribution_hits / attribution_precision_denominator
+                               if attribution_precision_denominator else None),
+        labelled_abstentions=labelled_abstentions,
+        expected_abstentions=expected_abstentions,
+        correct_abstentions=correct_abstentions,
+        correct_abstention_rate=(correct_abstentions / labelled_abstentions
+                                 if labelled_abstentions else None),
+        abstention_recall=(correct_abstentions / expected_abstentions
+                           if expected_abstentions else None),
     )

@@ -1,0 +1,64 @@
+/*
+ * Light tea-garden look for the 4 existing control panels shown in pop-ups
+ * (approvals, verification, AI investigation, kill switch).
+ * Only colours and fonts change; the panels' code and safety logic are untouched.
+ * Scoped to .legacy-panel so nothing else in the app is affected.
+ */
+.legacy-panel {
+  /* Surfaces */
+  --bg-canvas: #F4F8F6;
+  --bg-surface: #FFFFFF;
+  --bg-elevated: #EEF4F2;
+  --bg-subtle: #F4F8F6;
+
+  /* Borders */
+  --border-subtle: #DCE8E3;
+  --border-strong: #C3D8D0;
+
+  /* Text (all pass 4.5:1 on white) */
+  --text-primary: #0F2E2B;
+  --text-secondary: #36564F;
+  --text-muted: #4A6A63;
+
+  /* Brand */
+  --brand-accent: #1F5C4A;
+  --brand-accent-hover: #123B30;
+  --brand-on-accent: #FFFFFF;
+  --brand-tint: #E7F0EC;
+  --brand-border: #B9D0C7;
+
+  /* Critical / Refuse: red */
+  --status-critical-fg: #B42318;
+  --status-critical-bg: #FDF1F0;
+  --status-critical-border: #E9B2AC;
+
+  /* Warning / Hold: amber, same as "held for a human" elsewhere */
+  --status-warning-fg: #6B4A0E;
+  --status-warning-bg: #FFF6E5;
+  --status-warning-border: #D79A2B;
+
+  /* Success / Pass: tea green */
+  --status-success-fg: #1F5C4A;
+  --status-success-bg: #E7F0EC;
+  --status-success-border: #9CC5B5;
+
+  /* Info / Active: blue */
+  --status-info-fg: #1D4E89;
+  --status-info-bg: #EAF2FB;
+  --status-info-border: #A9C4E6;
+
+  /* Neutral / Unknown */
+  --status-neutral-fg: #4A6A63;
+  --status-neutral-bg: #F1F5F3;
+  --status-neutral-border: #C3D8D0;
+
+  /* Typography and shape, matching the new pages */
+  --font-sans: 'Figtree', system-ui, sans-serif;
+  --font-mono: 'IBM Plex Mono', ui-monospace, monospace;
+  --radius-sm: 8px;
+  --radius-md: 12px;
+
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+}

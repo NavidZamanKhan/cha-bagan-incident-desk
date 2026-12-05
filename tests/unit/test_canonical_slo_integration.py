@@ -4,6 +4,13 @@ import pytest
 from fastapi.testclient import TestClient
 
 from backend.api.app import create_app
+from backend.contracts import Actor, ActorRole
+
+
+def _readable_app():
+    lead = Actor("slo-history-lead", ActorRole.SRE_LEAD)
+    return create_app(actor_provider=lambda _request: lead,
+                      trusted_subjects=frozenset({lead.subject}))
 
 
 @pytest.mark.parametrize(
@@ -17,14 +24,14 @@ def test_canonical_replay_populations_and_unknown_windows(
     monkeypatch.setenv("CHA_BAGAN_STORE_BACKEND", "memory")
     monkeypatch.setenv("CHA_BAGAN_PIPELINE_PROFILE", "signals_real")
     monkeypatch.delenv("CHA_BAGAN_SLO_CONFIG_PATH", raising=False)
-    with TestClient(create_app()) as client:
+    with TestClient(_readable_app()) as client:
         response = client.post(
             "/api/v1/runs",
             json={"dataset_ref": f"corrected/scenario-{scenario}.compact.json"},
         )
         assert response.status_code == 202, response.text
         body = response.json()
-        assert body["pipeline"]["termination_reason"] == "CORRELATOR_UNAVAILABLE"
+        assert body["pipeline"]["termination_reason"] == "ATTRIBUTOR_UNAVAILABLE"
         incident_id = body["incident_id"]
         events = client.get(f"/api/v1/history/{incident_id}").json()["items"]
         observe = next(e for e in events if e["payload"].get("stage") == "observe")
@@ -40,7 +47,11 @@ def test_canonical_replay_populations_and_unknown_windows(
         assert sli["budget"]["basis"] == "projected"
         view = client.get(f"/api/v1/incidents/{incident_id}").json()
         assert view["sli_refs"] == [sli["id"]]
-        assert view["impact"] is None
+        assert view["impact"]["users_failed_requests"] == expected_bad
+        assert view["severity"] == ("SEV-2" if scenario == "B" else "SEV-1")
+        impact_event = next(e for e in events if e["payload"].get("stage") == "impact")
+        assert impact_event["event_type"] == "severity_changed"
+        assert impact_event["evidence_refs"]
         assert view["allowed_actions"] == []
 
 
@@ -50,7 +61,7 @@ def test_slo_yaml_reaches_domain_evaluator_and_run_version(monkeypatch, tmp_path
     monkeypatch.setenv("CHA_BAGAN_STORE_BACKEND", "memory")
     monkeypatch.setenv("CHA_BAGAN_PIPELINE_PROFILE", "signals_real")
     monkeypatch.setenv("CHA_BAGAN_SLO_CONFIG_PATH", str(path))
-    with TestClient(create_app()) as client:
+    with TestClient(_readable_app()) as client:
         response = client.post(
             "/api/v1/runs", json={"dataset_ref": "corrected/scenario-A.compact.json"},
         )

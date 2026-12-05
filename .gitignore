@@ -17,6 +17,7 @@ frontend/node_modules/
 frontend/dist/
 frontend/.vite/
 diagrams/node_modules/
+frontend/*.tsbuildinfo
 
 # Environment & Local Data
 .env
@@ -34,3 +35,4 @@ tsdb-*/
 # OS / Editor
 .DS_Store
 Thumbs.db
+

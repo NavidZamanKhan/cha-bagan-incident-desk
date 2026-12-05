@@ -3,16 +3,16 @@
 Delegates verification math exclusively to an injected `VerifyRecoveryFn` (never
 recreating teammate-owned SLI/verification algorithms), fails closed when
 authoritative verification is unavailable, enforces configurable hold/coverage
-and independent deployment-sync gates, and handles Scenario M (`cause_removed=True`,
-`symptom_resolved=False`) by refusing premature resolution.
+and independent deployment-sync gates, and preserves Scenario M's HOLD
+(`cause_removed=True`, `symptom_resolved=False`) against premature resolution.
 """
 
 from __future__ import annotations
 
 import importlib
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Literal
 from uuid import uuid4
 
 from backend.application.commands import PlatformIncidentCommand
@@ -21,8 +21,10 @@ from backend.contracts import (
     CommandRequest,
     EffectReceipt,
     Outcome,
+    Scope,
     SliEvaluation,
     SyncObservation,
+    TimeWindow,
     Verification,
     VerificationDisposition,
     VerifyRecoveryFn,
@@ -30,11 +32,36 @@ from backend.contracts import (
 
 
 @dataclass(frozen=True)
+class PostFixSample:
+    window: TimeWindow
+    rows: tuple[dict[str, Any], ...]
+
+
+@dataclass(frozen=True)
+class PostFixEvidence:
+    """Rows and provenance supplied by a server-owned telemetry adapter."""
+
+    run_id: str
+    action_ref: str
+    source: Literal["telemetry", "fixture-replay"]
+    source_ref: str
+    fixture_hash: str | None
+    observed_at: str
+    source_digest: str
+    samples: tuple[PostFixSample, ...]
+    incident_id: str | None = None
+    action_event_id: str | None = None
+    action_receipt_digest: str | None = None
+    scope: Scope | None = None
+    metric_digest: str | None = None
+
+
+@dataclass(frozen=True)
 class HoldPolicy:
     """Configurable post-action observation hold and sample coverage gates (Contract §4)."""
 
     min_intervals: int = 3
-    min_hold_seconds: int = 300
+    min_hold_seconds: int = 180
     min_coverage: float = 0.95
     require_sync: bool = False
     policy_version: str = "v0.1"
@@ -50,10 +77,10 @@ def _parse_iso(ts: str | None) -> datetime | None:
 
 
 def discover_verify_recovery_fn() -> VerifyRecoveryFn | None:
-    """Discover Tahmid's VerifyRecoveryFn if merged on playground; otherwise None."""
+    """Discover Tahmid's authoritative VerifyRecoveryFn when installed."""
     for mod_name in (
-        "backend.domain.safety.verification",
         "backend.domain.signals.verification",
+        "backend.domain.safety.verification",
         "backend.domain.safety",
     ):
         try:
@@ -71,6 +98,38 @@ def verification_to_dict(v: Verification) -> dict[str, Any]:
     data["disposition"] = v.disposition.value
     data["sli_refs"] = list(v.sli_refs)
     return data
+
+
+def enforce_sample_hold(
+    raw: Verification,
+    samples: tuple[SliEvaluation, ...],
+    policy: HoldPolicy,
+) -> tuple[VerificationDisposition, str | None]:
+    """Apply the platform's minimum three contiguous one-minute sample gate."""
+    disposition, gap = raw.disposition, raw.remaining_gap
+    required = max(3, policy.min_intervals)
+    if len(samples) < required and disposition is VerificationDisposition.HOLD:
+        return VerificationDisposition.UNKNOWN, "INSUFFICIENT_HOLD_OR_COVERAGE"
+    if disposition is not VerificationDisposition.PASS:
+        return disposition, gap
+
+    windows = [(_parse_iso(s.window.start), _parse_iso(s.window.end)) for s in samples]
+    one_minute_hold = all(
+        start is not None and end is not None and (end - start).total_seconds() == 60
+        for start, end in windows
+    ) and all(windows[i][1] == windows[i + 1][0] for i in range(len(windows) - 1))
+    held_s = (
+        (windows[-1][1] - windows[0][0]).total_seconds()
+        if windows and one_minute_hold else -1.0
+    )
+    if raw.cause_removed is not True or raw.symptom_resolved is not True:
+        return VerificationDisposition.UNKNOWN, gap or "INCOMPLETE_CAUSE_OR_SYMPTOM_PROOF"
+    if (
+        len(samples) < required or not one_minute_hold or held_s < policy.min_hold_seconds
+        or raw.coverage is None or raw.coverage < policy.min_coverage
+    ):
+        return VerificationDisposition.UNKNOWN, "INSUFFICIENT_HOLD_OR_COVERAGE"
+    return disposition, gap
 
 
 class RecoveryVerificationService:
@@ -126,23 +185,10 @@ class RecoveryVerificationService:
             "policy_version": policy.policy_version,
             **(extra_policy or {}),
         }
+        merged_policy["min_hold_intervals"] = max(
+            3, int(merged_policy.get("min_hold_intervals", policy.min_intervals)),
+        )
         raw = self.verify_recovery(receipt, sync_observation, post_effect_sli, merged_policy)
-
-        # Scenario M: cause was removed, but symptoms persist -> must FAIL, never PASS!
-        if raw.cause_removed is True and raw.symptom_resolved is False:
-            return Verification(
-                id=raw.id or f"ver-{uuid4()}",
-                action_ref=raw.action_ref or receipt.effect_key,
-                cause_removed=True,
-                symptom_resolved=False,
-                hold_start=raw.hold_start,
-                hold_end=raw.hold_end,
-                coverage=raw.coverage,
-                sli_refs=raw.sli_refs,
-                disposition=VerificationDisposition.FAIL,
-                sync_ref=raw.sync_ref or sync_ref,
-                remaining_gap=raw.remaining_gap or "CAUSE_REMOVED_SYMPTOMS_PERSIST",
-            )
 
         disposition = raw.disposition
         gap = raw.remaining_gap
@@ -157,26 +203,13 @@ class RecoveryVerificationService:
                 disposition = VerificationDisposition.HOLD
             gap = gap or "DEPLOYMENT_SYNC_UNCONFIRMED"
 
-        # Enforce cause+symptom truth, continuous hold duration, interval count, and coverage.
-        if disposition is VerificationDisposition.PASS:
-            start_dt = _parse_iso(raw.hold_start)
-            end_dt = _parse_iso(raw.hold_end)
-            held_s = (end_dt - start_dt).total_seconds() if (start_dt and end_dt) else -1.0
-            if raw.cause_removed is not True or raw.symptom_resolved is not True:
-                disposition = VerificationDisposition.HOLD
-                gap = gap or "INCOMPLETE_CAUSE_OR_SYMPTOM_PROOF"
-            elif (
-                len(post_effect_sli) < policy.min_intervals
-                or held_s < policy.min_hold_seconds
-                or raw.coverage is None
-                or raw.coverage < policy.min_coverage
-            ):
-                disposition = VerificationDisposition.HOLD
-                gap = gap or "INSUFFICIENT_HOLD_OR_COVERAGE"
+        disposition, gap = enforce_sample_hold(
+            replace(raw, disposition=disposition, remaining_gap=gap), post_effect_sli, policy,
+        )
 
         return Verification(
             id=raw.id or f"ver-{uuid4()}",
-            action_ref=raw.action_ref or receipt.effect_key,
+            action_ref=receipt.effect_key,
             cause_removed=raw.cause_removed,
             symptom_resolved=raw.symptom_resolved,
             hold_start=raw.hold_start,
@@ -201,12 +234,18 @@ class RecoveryVerificationService:
         idempotency_key: str,
         hold_policy: HoldPolicy | None = None,
         extra_policy: dict[str, Any] | None = None,
+        provenance: dict[str, Any] | None = None,
     ) -> tuple[Verification, Outcome]:
         policy = hold_policy or self.default_hold_policy
         verification = self.evaluate(
             receipt, sync_observation, post_effect_sli,
             hold_policy=policy, extra_policy=extra_policy,
         )
+        if provenance is None:
+            verification = replace(
+                verification, disposition=VerificationDisposition.UNKNOWN,
+                remaining_gap="POST_FIX_PROVENANCE_UNAVAILABLE",
+            )
         deployment_synced = sync_observation.synced if sync_observation is not None else None
         cmd = CommandRequest(
             command_type="record_verification",
@@ -216,6 +255,7 @@ class RecoveryVerificationService:
                 "verification": verification_to_dict(verification),
                 "deployment_synced": deployment_synced,
                 "policy_version": policy.policy_version,
+                "provenance": provenance or {},
             },
         )
         outcome = self.command_service.handle(cmd, actor, expected_version, idempotency_key)

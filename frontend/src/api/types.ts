@@ -374,6 +374,8 @@ export interface IncidentView {
   degraded_sources: string[];
   allowed_actions: string[];
   sli_summary?: SliEvaluation | null;
+  provenance?: string;
+  telemetry_source?: string;
 }
 
 export interface PageResponse<T> {
@@ -486,12 +488,205 @@ export interface InvestigateResponse {
   trajectory_count: number;
   steps: InvestigateStepSummary[];
   real_remediation_enabled: boolean;
+  reasoning_adapter?: string | null;
+  reasoning_model?: string | null;
+  fallback_used?: boolean;
+  provider_failures?: string[];
+  causal_explanation?: string | null;
+  recommended_actions?: Record<string, unknown>[];
+  question?: string | null;
+  focus?: string;
+  requested_by?: string | null;
+  learning_review?: Record<string, unknown> | null;
+}
+
+export type InvestigateFocus = "all" | "metrics" | "logs" | "traces" | "changes";
+
+export interface InvestigateRequest {
+  question?: string | null;
+  focus?: InvestigateFocus;
+}
+
+export interface SyntheticCatalogService {
+  id: string;
+  edge_service: string;
+  mechanisms: string[];
+}
+
+export interface SyntheticCatalogMechanism {
+  id: string;
+  label?: string;
+  description?: string;
+  [key: string]: unknown;
+}
+
+export interface SyntheticCatalog {
+  provenance: string;
+  supported_services: SyntheticCatalogService[];
+  mechanisms: SyntheticCatalogMechanism[];
+  limits: Record<string, Record<string, unknown>>;
+}
+
+export interface SyntheticIncidentRequest {
+  target_service: string;
+  mechanism: string;
+  request_volume: number;
+  failure_rate: number;
+  duration_s: number;
+  seed?: number | null;
+}
+
+export interface SyntheticIncidentResponse {
+  id: string;
+  incident_id: string;
+  dataset_ref: string;
+  status: string;
+  provenance: string;
+  telemetry_source: string;
+  provisional: boolean;
+  replayed: boolean;
+  parameters: Record<string, unknown>;
+  sli_summary: Record<string, unknown> | null;
+  impact_summary: Record<string, unknown> | null;
+  pipeline: Record<string, unknown>;
+  learning_review: Record<string, unknown> | null;
+  store_mode?: string;
+}
+
+export interface IncidentBrief {
+  incident_id: string;
+  run_id: string;
+  provenance: string;
+  generated_by: string;
+  as_of: string;
+  version: number;
+  problem: string;
+  impact: string;
+  cause: string;
+  uncertainty: string[];
+  next_action: string;
+  evidence_refs: string[];
+  learning_review?: Record<string, unknown> | null;
+}
+
+export interface IncidentRecommendationItem {
+  advisory_status: string;
+  execution_authorized: boolean;
+  real_remediation_enabled: boolean;
+  execution_blockers: string[];
+  required_roles: string[];
+  operator_guidance: string;
+  action: Record<string, unknown>;
+  guard_trace?: Record<string, unknown>;
+  effective_decision?: string | null;
+}
+
+export interface IncidentRecommendationsResponse {
+  incident_id: string;
+  run_id: string;
+  provenance: string;
+  real_remediation_enabled: boolean;
+  kill_switch_active: boolean;
+  autonomy_level: AutonomyLevel;
+  recommendations: IncidentRecommendationItem[];
+}
+
+export interface AnalyticsTimeSeriesPoint {
+  timestamp: string;
+  total: number;
+  errors: number;
+  error_rate: number;
+  p95_latency_ms: number | null;
+}
+
+export interface AnalyticsTopologyNode {
+  id: string;
+  label: string;
+  role: string;
+}
+
+export interface AnalyticsTopologyEdge {
+  source: string;
+  target: string;
+  observation_type: string;
+  evidence_refs: string[];
+  error_count?: number;
+  change_ref?: string;
+  rationale?: string;
+}
+
+export interface IncidentAnalytics {
+  incident_id: string;
+  run_id: string;
+  provenance: string;
+  sli_summary: Record<string, unknown>;
+  impact_summary: Record<string, unknown>;
+  time_series: AnalyticsTimeSeriesPoint[];
+  topology: {
+    nodes: AnalyticsTopologyNode[];
+    edges: AnalyticsTopologyEdge[];
+  };
+  gaps: string[];
+}
+
+export interface LearningReviewOption {
+  ref: string;
+  gap: string;
+  question: string;
+  evidence_refs: string[];
+}
+
+export interface LearningReview {
+  options: LearningReviewOption[];
+  selected_ref: string | null;
+  correction_ref: string | null;
+  contradictory_evidence: boolean;
+}
+
+export interface LearningDecisionResponse {
+  incident_id: string;
+  run_id: string;
+  incident_version: number;
+  learning_review: LearningReview | null;
+}
+
+export interface ReviewCorrectionRequest {
+  before_ref: string;
+  after_ref: string;
+  rationale: string;
+  evidence_refs: string[];
+  supersedes?: string | null;
+}
+
+export interface ReviewCorrection {
+  id: string;
+  reviewer: string;
+  rationale: string;
+  version: number;
+  valid_from: string;
+  before: Record<string, unknown>;
+  after: Record<string, unknown>;
+  scope: Record<string, unknown>;
+  evidence_refs: string[];
+  feature_signature: string;
+  supersedes: string | null;
+}
+
+export interface CorrectionItem {
+  event_id: string;
+  run_id: string;
+  recorded_at: string;
+  actor: Record<string, unknown>;
+  proposal_ref: string;
+  correction?: Record<string, unknown>;
+  evidence_refs?: string[];
 }
 
 export interface PostIncidentReview {
   incident_id: string;
   run_id: string;
   timeline_event_ids: string[];
+  corrections?: ReviewCorrection[];
   impact: ImpactSummary | null;
   budget: ErrorBudget | null;
   causal_narrative: string;

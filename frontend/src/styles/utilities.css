@@ -1,0 +1,16 @@
+@layer theme, utilities;
+@import "tailwindcss/theme.css" layer(theme);
+@import "tailwindcss/utilities.css" layer(utilities) source(none);
+
+@source "../components/ui";
+
+@theme inline {
+  --color-brand: var(--brand-accent);
+  --color-brand-hover: var(--brand-accent-hover);
+  --color-on-brand: var(--brand-on-accent);
+  --color-desk-surface: var(--bg-surface);
+  --color-desk-hover: var(--bg-elevated);
+  --color-desk-border: var(--border-strong);
+  --color-desk-text: var(--text-primary);
+  --radius-control: var(--radius-sm);
+}

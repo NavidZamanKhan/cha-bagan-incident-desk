@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import asdict, dataclass
-from datetime import UTC, datetime
+from dataclasses import asdict, dataclass, replace
+from datetime import UTC, datetime, timedelta
 from threading import RLock
 from typing import Any, Literal
 from uuid import uuid4
@@ -42,6 +42,43 @@ def _normalize_expires_at(value: Any) -> str | None:
     if parsed.tzinfo is None:
         raise ValueError("expires_at must include a timezone")
     return parsed.astimezone(UTC).isoformat()
+
+
+def _approved_plan_action_digests(payload: dict[str, Any]) -> tuple[str, ...]:
+    """Bind a canonical plan approval to exact ActionRequest payloads only."""
+    actions = payload.get("actions")
+    plan = payload.get("plan")
+    revision = payload.get("target_revision")
+    if (not isinstance(actions, list) or not actions or not isinstance(plan, dict)
+            or not isinstance(revision, str) or not revision
+            or payload.get("snapshot_target") is None
+            or payload.get("action_digest") != canonical_payload_digest(actions)
+            or plan.get("actions") != actions
+            or plan.get("plan_id") != payload.get("plan_id")
+            or plan.get("version") != payload.get("plan_version")):
+        return ()
+    result: list[str] = []
+    for action in actions:
+        if (not isinstance(action, dict)
+                or action.get("target") != payload["snapshot_target"]
+                or not isinstance(action.get("args"), dict)
+                or not isinstance(action.get("evidence_refs"), list)
+                or not action.get("evidence_refs")):
+            continue
+        request = {
+            "plan_id": payload["plan_id"],
+            "plan_version": payload["plan_version"],
+            "action_id": action.get("id"),
+            "target": action["target"],
+            "operation": action.get("operation"),
+            "args": action["args"],
+            "target_revision": revision,
+            "policy_version": plan.get("policy_version"),
+            "evidence_refs": action["evidence_refs"],
+        }
+        if all(request.get(key) for key in ("action_id", "operation", "policy_version")):
+            result.append(canonical_payload_digest(request))
+    return tuple(dict.fromkeys(result))
 
 
 _SIMULATED_DESTINATION = "remediation:simulated"
@@ -163,20 +200,24 @@ class PostgresAuthorization:
         return Outcome(f"cmd-{uuid4()}", ReceiptStatus.APPLIED,
                        version=row[1]["version"], replayed=True)
 
-    def _remember(self, cur, scope: str, key: str, digest: str, version: int) -> None:
+    def _remember(self, cur, scope: str, key: str, digest: str, version: int,
+                  command_id: str | None = None) -> None:
         cur.execute("INSERT INTO platform_audit.reservations "
                     "(scope_key,idempotency_key,payload_digest,command_id,status,outcome_payload) "
                     "VALUES (%s,%s,%s,%s,'applied',%s)",
-                    (scope, key, digest, f"cmd-{uuid4()}", Jsonb({"version": version})))
+                    (scope, key, digest, command_id or f"cmd-{uuid4()}", Jsonb({"version": version})))
 
     def _append_with_id(self, cur, stream_id: str, run_id: str, actor: Actor,
-                        kind: EventType, payload: dict[str, Any]) -> tuple[int, str]:
+                        kind: EventType, payload: dict[str, Any],
+                        evidence_refs: tuple[str, ...] = ()) -> tuple[int, str]:
         cur.execute("INSERT INTO platform_audit.streams (stream_id) VALUES (%s) ON CONFLICT DO NOTHING",
                     (stream_id,))
         cur.execute("SELECT version FROM platform_audit.streams WHERE stream_id = %s FOR UPDATE",
                     (stream_id,))
         version = cur.fetchone()[0] + 1
         event = _event(stream_id, version, run_id, actor, kind, payload)
+        if evidence_refs:
+            event = replace(event, evidence_refs=evidence_refs)
         cur.execute("INSERT INTO platform_audit.events (event_id, stream_id, stream_version, body) "
                     "VALUES (%s, %s, %s, %s)",
                     (event.event_id, stream_id, version, Jsonb(asdict(event))))
@@ -188,6 +229,57 @@ class PostgresAuthorization:
                 kind: EventType, payload: dict[str, Any]) -> int:
         version, _ = self._append_with_id(cur, stream_id, run_id, actor, kind, payload)
         return version
+
+    def record_correction(
+        self, command: CommandRequest, actor: Actor, expected_version: int,
+        idempotency_key: str,
+    ) -> Outcome:
+        """Append an approved human correction to the incident's existing audit stream."""
+        incident_id = command.incident_id or ""
+        payload = command.payload
+        digest = canonical_payload_digest(payload)
+        with _connect() as conn, conn.cursor() as cur:
+            scope_key = f"correction:{incident_id}"
+            cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+                        (f"{len(scope_key)}:{scope_key}:{idempotency_key}",))
+            cur.execute("SELECT payload_digest, command_id, outcome_payload "
+                        "FROM platform_audit.reservations "
+                        "WHERE scope_key = %s AND idempotency_key = %s",
+                        (scope_key, idempotency_key))
+            prior = cur.fetchone()
+            if prior is not None:
+                if prior[0] != digest:
+                    return Outcome(prior[1], ReceiptStatus.REFUSED,
+                                   error="IDEMPOTENCY_CONFLICT", replayed=True)
+                return Outcome(prior[1], ReceiptStatus.APPLIED,
+                               version=prior[2]["version"], replayed=True)
+            cur.execute("SELECT version FROM platform_audit.streams WHERE stream_id = %s FOR UPDATE",
+                        (incident_id,))
+            row = cur.fetchone()
+            if row is None:
+                return Outcome(f"cmd-{uuid4()}", ReceiptStatus.REFUSED, error="UNKNOWN_ENTITY")
+            if row[0] != expected_version:
+                return Outcome(f"cmd-{uuid4()}", ReceiptStatus.REFUSED, error="STALE_VERSION")
+            now = datetime.now(UTC).isoformat()
+            refs = tuple(payload["evidence_refs"])
+            correction = {
+                "id": f"corr-{uuid4()}", "scope": payload["scope"],
+                "proposal_ref": payload["proposal_ref"],
+                "before": payload["before"], "after": payload["after"],
+                "evidence_refs": list(refs), "reviewer": actor.subject,
+                "rationale": payload["rationale"].strip(),
+                "feature_signature": payload["feature_signature"].strip(),
+                "version": row[0] + 1, "valid_from": now,
+                "supersedes": payload.get("supersedes"),
+            }
+            run_id = self._resolve_run_id(cur, incident_id, command.run_id)
+            version, _ = self._append_with_id(
+                cur, incident_id, run_id, actor, EventType.ATTRIBUTION_CORRECTED,
+                correction, refs,
+            )
+            command_id = f"cmd-{uuid4()}"
+            self._remember(cur, scope_key, idempotency_key, digest, version, command_id)
+            return Outcome(command_id, ReceiptStatus.APPLIED, version=version)
 
     def kill(self, actor: Actor, enabled: bool, expected_version: int,
              idempotency_key: str = "", rationale: str = "") -> Outcome:
@@ -251,12 +343,14 @@ class PostgresAuthorization:
                 return Outcome(f"cmd-{uuid4()}", ReceiptStatus.REFUSED,
                                error="STALE_VERSION", detail="Incident version changed")
             if decision == "approve":
-                cur.execute("SELECT 1 FROM platform_audit.events WHERE stream_id = %s "
+                cur.execute("SELECT body->'payload' FROM platform_audit.events WHERE stream_id = %s "
                             "AND body->>'event_type' = 'plan_proposed' "
                             "AND body->'payload'->>'action_digest' = %s "
-                            "AND (body->'payload'->>'plan_version')::bigint = %s LIMIT 1",
+                            "AND (body->'payload'->>'plan_version')::bigint = %s "
+                            "ORDER BY stream_version DESC LIMIT 1",
                             (incident_id, digest, plan_version))
-                if cur.fetchone() is None:
+                plan_row = cur.fetchone()
+                if plan_row is None:
                     self._audit_refusal(cur, incident_id, "decision", actor, idempotency_key,
                                         "APPROVAL_REQUIRED", "Matching plan unavailable")
                     return Outcome(f"cmd-{uuid4()}", ReceiptStatus.REFUSED,
@@ -270,7 +364,7 @@ class PostgresAuthorization:
                                     "plan_version": plan_version,
                                     "expected_version": expected_version,
                                     "rationale": payload.get("rationale", "")})
-            if decision in ("edit", "correct"):
+            if decision != "approve":
                 cur.execute("UPDATE platform_audit.safety_decisions SET decision = 'invalidated' "
                             "WHERE incident_id = %s AND decision = 'approve'",
                             (incident_id,))
@@ -284,6 +378,18 @@ class PostgresAuthorization:
                         "expires_at = EXCLUDED.expires_at",
                         (incident_id, digest, plan_version, version, decision, actor.subject,
                          expires_at))
+            if decision == "approve":
+                for action_digest in _approved_plan_action_digests(plan_row[0]):
+                    cur.execute("INSERT INTO platform_audit.safety_decisions "
+                                "(incident_id, action_digest, plan_version, approved_incident_version, "
+                                "decision, actor_subject, expires_at) VALUES (%s,%s,%s,%s,%s,%s,%s) "
+                                "ON CONFLICT (incident_id, action_digest) DO UPDATE SET "
+                                "plan_version = EXCLUDED.plan_version, "
+                                "approved_incident_version = EXCLUDED.approved_incident_version, "
+                                "decision = EXCLUDED.decision, actor_subject = EXCLUDED.actor_subject, "
+                                "expires_at = EXCLUDED.expires_at",
+                                (incident_id, action_digest, plan_version, version,
+                                 decision, actor.subject, expires_at))
             self._remember(cur, scope, idempotency_key, command_digest, version)
             return Outcome(f"cmd-{uuid4()}", ReceiptStatus.APPLIED, version=version)
 
@@ -325,7 +431,8 @@ class PostgresAuthorization:
         if destination is LifecycleState.PLANNING:
             cur.execute(
                 "SELECT 1 FROM platform_audit.events WHERE stream_id = %s "
-                "AND body->>'event_type' IN ('cause_attributed', 'attribution_corrected') LIMIT 1",
+                "AND body->>'event_type' IN ('cause_attributed', 'attribution_corrected') "
+                "AND body->'payload'->'learning_only' IS DISTINCT FROM 'true'::jsonb LIMIT 1",
                 (incident_id,),
             )
             if cur.fetchone() is None:
@@ -347,18 +454,7 @@ class PostgresAuthorization:
             if cur.fetchone() is None:
                 return "INVALID_TRANSITION"
         elif destination is LifecycleState.RESOLVED:
-            cur.execute(
-                "SELECT body->>'event_type' FROM platform_audit.events "
-                "WHERE stream_id = %s AND body->>'event_type' IN "
-                "('recovery_verified', 'verification_failed', 'incident_reopened') "
-                "ORDER BY stream_version DESC LIMIT 1",
-                (incident_id,),
-            )
-            latest = cur.fetchone()
-            if latest is None or latest[0] != "recovery_verified":
-                return "VERIFICATION_REQUIRED"
-            if not str(payload.get("rationale", "")).strip():
-                return "VERIFICATION_REQUIRED"
+            return "VERIFICATION_REQUIRED"  # Resolution requires close_incident's provenance check.
         if (
             (source is LifecycleState.RESOLVED and destination is LifecycleState.ATTRIBUTING)
             or (source is LifecycleState.ESCALATED and destination is LifecycleState.PLANNING)
@@ -503,7 +599,8 @@ class PostgresAuthorization:
                 else:
                     cur.execute("SELECT count(*) FROM platform_audit.events "
                                 "WHERE stream_id = %s AND stream_version > %s "
-                                "AND body->>'event_type' = ANY(%s)",
+                                "AND body->>'event_type' = ANY(%s) "
+                                "AND body->'payload'->'learning_only' IS DISTINCT FROM 'true'::jsonb",
                                 (incident_id, approval[2], _APPROVAL_INVALIDATING_EVENTS))
                     if cur.fetchone()[0]:
                         reason = "APPROVAL_REQUIRED"
@@ -691,7 +788,8 @@ class PostgresAuthorization:
                         cur.execute(
                             "SELECT count(*) FROM platform_audit.events "
                             "WHERE stream_id = %s AND stream_version > %s "
-                            "AND body->>'event_type' = ANY(%s)",
+                            "AND body->>'event_type' = ANY(%s) "
+                            "AND body->'payload'->'learning_only' IS DISTINCT FROM 'true'::jsonb",
                             (incident_id, approval[2], _APPROVAL_INVALIDATING_EVENTS),
                         )
                         if cur.fetchone()[0]:
@@ -883,7 +981,8 @@ class PostgresAuthorization:
             if approval and (plan_version is None or int(approval[1]) == plan_version):
                 cur.execute("SELECT count(*) FROM platform_audit.events "
                             "WHERE stream_id = %s AND stream_version > %s "
-                            "AND body->>'event_type' = ANY(%s)",
+                            "AND body->>'event_type' = ANY(%s) "
+                            "AND body->'payload'->'learning_only' IS DISTINCT FROM 'true'::jsonb",
                             (incident_id, approval[2], _APPROVAL_INVALIDATING_EVENTS))
                 if cur.fetchone()[0] == 0:
                     refs = (f"approval:{incident_id}:{action_digest}:{approval[0]}",)
@@ -994,6 +1093,7 @@ class PostgresAuthorization:
         cause_removed = v_data.get("cause_removed")
         symptom_resolved = v_data.get("symptom_resolved")
         deployment_synced = payload.get("deployment_synced")
+        provenance = dict(payload.get("provenance") or {})
 
         # Scenario M & premature-pass safeguard: never persist 'pass' unless both
         # cause_removed and symptom_resolved are explicitly True and sync is not False.
@@ -1001,12 +1101,26 @@ class PostgresAuthorization:
             cause_removed is not True
             or symptom_resolved is not True
             or deployment_synced is False
+            or provenance.get("source") not in ("telemetry", "fixture-replay")
+            or not provenance.get("source_ref")
+            or not provenance.get("source_digest")
+            or tuple(provenance.get("sample_refs") or ()) != tuple(v_data.get("sli_refs") or ())
+            or len(provenance.get("sample_refs") or ()) < 3
         ):
             return Outcome(
                 f"cmd-{uuid4()}", ReceiptStatus.REFUSED,
                 error="VERIFICATION_REQUIRED",
-                detail="Passing verification requires cause_removed=True, symptom_resolved=True, and non-failed sync",
+                detail="Passing verification requires cause, symptom, sync, and trusted post-fix provenance",
             )
+        if disposition == "pass":
+            try:
+                observed_at = datetime.fromisoformat(str(provenance["observed_at"]))
+                if (observed_at.tzinfo is None
+                        or not 0 <= (datetime.now(UTC) - observed_at).total_seconds() <= 300):
+                    raise ValueError("stale provenance")
+            except (KeyError, TypeError, ValueError):
+                return Outcome(f"cmd-{uuid4()}", ReceiptStatus.REFUSED,
+                               error="VERIFICATION_REQUIRED", detail="Post-fix provenance is stale")
 
         with _connect() as conn, conn.cursor() as cur:
             cur.execute("SELECT version FROM platform_audit.safety_control WHERE id = true FOR UPDATE")
@@ -1030,6 +1144,17 @@ class PostgresAuthorization:
                                error="STALE_VERSION", detail="Incident version changed")
 
             run_id = self._resolve_run_id(cur, incident_id, command.run_id)
+            if disposition == "pass":
+                cur.execute(
+                    "SELECT 1 FROM platform_audit.events WHERE stream_id = %s "
+                    "AND body->>'event_type' = 'action_executed' "
+                    "AND body->'payload'->>'effect_key' = %s LIMIT 1",
+                    (incident_id, str(v_data.get("action_ref") or "")),
+                )
+                if cur.fetchone() is None:
+                    return Outcome(f"cmd-{uuid4()}", ReceiptStatus.REFUSED,
+                                   error="VERIFICATION_REQUIRED",
+                                   detail="Referenced action was not executed for this incident")
             ev_type = (
                 EventType.RECOVERY_VERIFIED if disposition == "pass"
                 else EventType.VERIFICATION_FAILED if disposition == "fail"
@@ -1041,13 +1166,14 @@ class PostgresAuthorization:
                 "verification": v_data,
                 "deployment_synced": deployment_synced,
                 "policy_version": str(payload.get("policy_version", "v0.1")),
+                "provenance": provenance,
             })
             cur.execute(
                 "INSERT INTO platform_audit.verifications "
                 "(verification_id, incident_id, run_id, stream_version, action_ref, sync_ref, "
                 "cause_removed, deployment_synced, symptom_resolved, hold_start, hold_end, "
-                "coverage, sli_refs, disposition, remaining_gap, policy_version) "
-                "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+                "coverage, sli_refs, disposition, remaining_gap, policy_version, provenance) "
+                "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
                 (
                     vid, incident_id, run_id, version,
                     str(v_data.get("action_ref", "")),
@@ -1058,6 +1184,7 @@ class PostgresAuthorization:
                     Jsonb(list(v_data.get("sli_refs") or [])),
                     disposition, v_data.get("remaining_gap"),
                     str(payload.get("policy_version", "v0.1")),
+                    Jsonb(provenance),
                 ),
             )
             self._remember(cur, scope, idempotency_key, digest, version)
@@ -1117,14 +1244,20 @@ class PostgresAuthorization:
                                detail=f"Incident must be in VERIFYING to close (got {source_lc.value})")
 
             cur.execute(
-                "SELECT stream_version, cause_removed, deployment_synced, symptom_resolved, disposition "
+                "SELECT stream_version, cause_removed, deployment_synced, symptom_resolved, "
+                "disposition, provenance, recorded_at, sli_refs "
                 "FROM platform_audit.verifications "
                 "WHERE verification_id = %s AND incident_id = %s",
                 (verified_ref, incident_id),
             )
             ver_row = cur.fetchone()
+            proof = dict(ver_row[5] or {}) if ver_row is not None else {}
             if (ver_row is None or ver_row[4] != "pass" or ver_row[1] is not True
-                    or ver_row[3] is not True or ver_row[2] is False):
+                    or ver_row[3] is not True or ver_row[2] is False
+                    or proof.get("source") not in ("telemetry", "fixture-replay")
+                    or not proof.get("source_ref") or not proof.get("source_digest")
+                    or tuple(proof.get("sample_refs") or ()) != tuple(ver_row[7] or ())
+                    or ver_row[6] < datetime.now(UTC) - timedelta(minutes=15)):
                 self._audit_refusal(cur, incident_id, "close_incident", actor,
                                     idempotency_key, "VERIFICATION_REQUIRED",
                                     "Referenced verification is missing or did not pass")
@@ -1139,7 +1272,8 @@ class PostgresAuthorization:
                 "SELECT 1 FROM platform_audit.events "
                 "WHERE stream_id = %s AND stream_version > %s "
                 "AND body->>'event_type' IN ('verification_failed', 'incident_reopened', "
-                "'plan_proposed', 'plan_edited', 'attribution_corrected') LIMIT 1",
+                "'plan_proposed', 'plan_edited', 'attribution_corrected') "
+                "AND body->'payload'->'learning_only' IS DISTINCT FROM 'true'::jsonb LIMIT 1",
                 (incident_id, ver_stream_version),
             )
             if cur.fetchone() is not None:
@@ -1326,6 +1460,11 @@ class MemoryAuthorization:
                  idempotency_key: str = "") -> Outcome:
         return Outcome(f"cmd-{uuid4()}", ReceiptStatus.REFUSED,
                        error="NON_DURABLE_MODE", detail="Approval is not durable")
+
+    def record_correction(self, command: CommandRequest, actor: Actor,
+                          expected_version: int, idempotency_key: str) -> Outcome:
+        return Outcome(f"cmd-{uuid4()}", ReceiptStatus.REFUSED,
+                       error="NON_DURABLE_MODE", detail="Correction requires durable audit storage")
 
     def control(self, command: CommandRequest, actor: Actor, expected_version: int,
                 idempotency_key: str = "") -> Outcome:

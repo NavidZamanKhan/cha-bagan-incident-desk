@@ -8,29 +8,34 @@ import {
   type KillSwitchState,
   type PlatformHealth,
 } from "./api/index.ts";
-import { AutonomyControls } from "./components/AutonomyControls.tsx";
-import { Layout, type NavSection } from "./components/Layout.tsx";
-import {
-  DegradedBadge,
-  ErrorBanner,
-  LoadingState,
-} from "./components/StatusStates.tsx";
-import { IncidentDeskPage } from "./pages/IncidentDeskPage.tsx";
-import { ScenariosPage } from "./pages/ScenariosPage.tsx";
+import type { NavSection } from "./components/Layout.tsx";
+import { AppShell } from "./features/shell/AppShell.tsx";
+import { pathForSection, sectionFromPath } from "./features/shell/routes.ts";
+import { PlatformPage } from "./features/platform/PlatformPage.tsx";
+import { StateMessage } from "./features/command-desk/components/shared/StateMessage.tsx";
+import { ArchitecturePage } from "./features/architecture/ArchitecturePage.tsx";
+import { SessionPanel } from "./features/session/SessionPanel.tsx";
+import { SignInDialog } from "./features/session/SignInDialog.tsx";
+import { getBearerToken, restoreSession, signOut, type SessionActor } from "./api/session.ts";
+import { CommandDeskPage } from "./features/command-desk/CommandDeskPage.tsx";
+import { RunScenarioPage } from "./features/scenarios/RunScenarioPage.tsx";
 import { normalizeApiError } from "./state/deskStore.ts";
 
-const PlatformHealthPage = lazy(async () => ({ default: (await import("./pages/PlatformHealthPage.tsx")).PlatformHealthPage }));
-const ReviewLearningPage = lazy(async () => ({ default: (await import("./pages/ReviewLearningPage.tsx")).ReviewLearningPage }));
-
-const SECTION_META: Record<NavSection, { title: string; subtitle: string }> = {
-  desk: { title: "Incident Command Desk", subtitle: "Triage incidents and review the next safe action." },
-  scenarios: { title: "Scenarios & Replay", subtitle: "Replay a fixture to inspect how the desk handles an incident or suppresses a page." },
-  review: { title: "Review & Learning", subtitle: "Inspect incident history, post-incident reports, and calibration." },
-  platform: { title: "Platform Health", subtitle: "Check backend readiness, worker health, and global safety controls." },
-};
+const ReviewLearningPage = lazy(async () => ({ default: (await import("./features/review/ReviewPage.tsx")).ReviewPage }));
 
 export default function App() {
-  const [activeSection, setActiveSection] = useState<NavSection>("desk");
+  const [activeSection, setActiveSection] = useState<NavSection>(() => sectionFromPath(window.location.pathname));
+
+  // Keep the address bar in step with the page (refresh, back/forward and shared links work).
+  useEffect(() => {
+    const path = pathForSection(activeSection);
+    if (window.location.pathname !== path) window.history.pushState(null, "", path);
+  }, [activeSection]);
+  useEffect(() => {
+    const onPop = () => setActiveSection(sectionFromPath(window.location.pathname));
+    window.addEventListener("popstate", onPop);
+    return () => window.removeEventListener("popstate", onPop);
+  }, []);
   const [dataMode, setDataMode] = useState<DataSourceMode>(() =>
     resolveDefaultApiMode(import.meta.env.VITE_API_MODE),
   );
@@ -45,17 +50,30 @@ export default function App() {
   const [reviewListError, setReviewListError] = useState<ErrorBody | null>(null);
   const [reviewRefresh, setReviewRefresh] = useState(0);
   const [focusControls, setFocusControls] = useState(false);
-  const controlsHeadingRef = useRef<HTMLDivElement>(null);
+  const [sessionActor, setSessionActor] = useState<SessionActor | null>(null);
+  const [signInOpen, setSignInOpen] = useState(false);
+  const apiBaseUrl = import.meta.env.VITE_API_BASE_URL ?? "";
 
   const activeRequestRef = useRef<AbortController | null>(null);
   const requestSeqRef = useRef<number>(0);
 
+  // Live mode: if a demo role cookie is still valid, show who is signed in after a reload.
+  useEffect(() => {
+    if (dataMode !== "live") return;
+    let cancelled = false;
+    void restoreSession(apiBaseUrl).then((actor) => {
+      if (!cancelled && actor) setSessionActor(actor);
+    });
+    return () => { cancelled = true; };
+  }, [dataMode, apiBaseUrl]);
+
   const client = useMemo(
     () =>
       createDeskApiClient(dataMode, {
-        baseUrl: import.meta.env.VITE_API_BASE_URL ?? "",
+        baseUrl: apiBaseUrl,
+        getAuthToken: getBearerToken,
       }),
-    [dataMode],
+    [dataMode, apiBaseUrl],
   );
 
   const loadBootstrapState = useCallback(async () => {
@@ -139,84 +157,63 @@ export default function App() {
     setFocusControls(true);
   }, []);
 
-  useEffect(() => {
-    if (activeSection === "platform" && focusControls) {
-      controlsHeadingRef.current?.focus();
-      setFocusControls(false);
-    }
-  }, [activeSection, focusControls]);
+  const handleControlsOpened = useCallback(() => setFocusControls(false), []);
 
   const handleReviewSelectIncident = useCallback((incidentId: string) => {
     setSelectedIncidentId(incidentId);
   }, []);
 
-  const meta = SECTION_META[activeSection];
   const isMock = dataMode === "mock";
   return (
-    <Layout
+    <AppShell
       activeSection={activeSection}
       onSelectSection={setActiveSection}
-      actorLabel={isMock ? "Mock operator" : "Backend authorization"}
-      dataModeLabel={isMock ? "MOCK MODE" : "LIVE API"}
-      killSwitchEnabled={killSwitch?.kill_enabled ?? null}
+      mode={dataMode}
+      onModeChange={handleModeSwitch}
+      killSwitch={killSwitch}
       onManageKillSwitch={handleManageKillSwitch}
-      killSwitchBanner={
-        killSwitch?.kill_enabled ? (
-          <>
-            <span>
-              <strong>Global kill switch active (L0).</strong> Read-only investigation is available.
-            </span>
-            <button type="button" className="btn-secondary" onClick={handleManageKillSwitch}>
-              View Kill Switch Controls
-            </button>
-          </>
-        ) : undefined
+      session={
+        <SessionPanel
+          mode={dataMode}
+          actor={sessionActor}
+          onSignIn={() => setSignInOpen(true)}
+          onSignOut={() => {
+            void signOut(apiBaseUrl).finally(() => {
+              setSessionActor(null);
+              void loadBootstrapState();
+            });
+          }}
+        />
       }
     >
-      <div className="page-header">
-        <div>
-          <h1 className="page-title">{meta.title}</h1>
-          <p className="page-subtitle">{meta.subtitle}</p>
-        </div>
-
-        <div className="topbar-meta" role="group" aria-label="Data source mode">
-          <button
-            type="button"
-            className="btn-secondary"
-            aria-pressed={isMock}
-            onClick={() => handleModeSwitch("mock")}
-          >
-            Mock Fixtures
-          </button>
-          <button
-            type="button"
-            className="btn-secondary"
-            aria-pressed={!isMock}
-            onClick={() => handleModeSwitch("live")}
-          >
-            Live API
-          </button>
-        </div>
-      </div>
+      <SignInDialog
+        open={signInOpen}
+        onOpenChange={setSignInOpen}
+        baseUrl={apiBaseUrl}
+        onSignedIn={(actor) => {
+          setSessionActor(actor);
+          void loadBootstrapState();
+        }}
+      />
 
       {!isMock && health && !health.durable_store ? (
-        <DegradedBadge
-          status="Non-durable backend"
-          reason={`Telemetry source: ${health.telemetry_mode}. Incident history is held in memory.`}
-        />
+        <p className="mx-auto mb-4 max-w-[1220px] rounded-xl bg-hold px-4 py-3 text-sm text-hold-foreground ring-1 ring-hold-border">
+          The backend keeps data in memory only (telemetry: {health.telemetry_mode}). History is lost if it restarts.
+        </p>
       ) : null}
 
       {!loading && apiError ? (
-        <ErrorBanner
-          error={apiError.error}
-          message={apiError.message}
-          detail={apiError.detail}
+        <StateMessage
+          kind="error"
+          title={apiError.message}
+          description={apiError.detail}
           onRetry={() => void loadBootstrapState()}
+          className="mx-auto mb-4 max-w-[1220px]"
         />
       ) : null}
 
       {activeSection === "desk" ? (
-        <IncidentDeskPage
+        <CommandDeskPage
           key={dataMode}
           client={client}
           mode={dataMode}
@@ -231,8 +228,12 @@ export default function App() {
         />
       ) : null}
 
+      {activeSection === "architecture" ? (
+        <ArchitecturePage key={dataMode} client={client} mode={dataMode} />
+      ) : null}
+
       {activeSection === "scenarios" ? (
-        <ScenariosPage
+        <RunScenarioPage
           key={dataMode}
           client={client}
           mode={dataMode}
@@ -242,9 +243,11 @@ export default function App() {
 
       {activeSection === "review" ? (
         <>
-          {reviewListLoading ? <LoadingState label="Loading incidents for review..." /> : null}
-          {reviewListError ? <ErrorBanner {...reviewListError} onRetry={() => setReviewRefresh((n) => n + 1)} /> : null}
-          <Suspense fallback={<LoadingState label="Opening Review & Learning..." />}>
+          {reviewListLoading ? <StateMessage kind="loading" title="Loading incidents…" className="mx-auto mb-4 max-w-[1220px]" /> : null}
+          {reviewListError ? (
+            <StateMessage kind="error" title={reviewListError.message} description={reviewListError.detail} onRetry={() => setReviewRefresh((n) => n + 1)} className="mx-auto mb-4 max-w-[1220px]" />
+          ) : null}
+          <Suspense fallback={<StateMessage kind="loading" title="Opening review…" className="mx-auto max-w-[1220px]" />}>
             <ReviewLearningPage
               key={`${dataMode}:${selectedIncidentId ?? "default"}`}
               client={client}
@@ -258,30 +261,17 @@ export default function App() {
       ) : null}
 
       {activeSection === "platform" ? (
-        <div className="f8-page">
-          <div ref={controlsHeadingRef} tabIndex={-1}>
-            <AutonomyControls
-              key={dataMode}
-              client={client}
-              mode={dataMode}
-              incident={null}
-              killSwitch={killSwitch}
-              platformHealth={health}
-              onStateChanged={() => void loadBootstrapState()}
-            />
-          </div>
-          <Suspense fallback={<LoadingState label="Opening Platform Health..." />}>
-            <PlatformHealthPage
-              key={`${dataMode}-${killSwitch?.version ?? "unknown"}`}
-              client={client}
-              mode={dataMode}
-              health={health}
-              killSwitch={killSwitch}
-              onRefreshBootstrap={() => void loadBootstrapState()}
-            />
-          </Suspense>
-        </div>
+        <PlatformPage
+          key={dataMode}
+          client={client}
+          mode={dataMode}
+          health={health}
+          killSwitch={killSwitch}
+          openControls={focusControls}
+          onControlsOpened={handleControlsOpened}
+          onStateChanged={() => void loadBootstrapState()}
+        />
       ) : null}
-    </Layout>
+    </AppShell>
   );
 }

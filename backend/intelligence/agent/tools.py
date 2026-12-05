@@ -2,7 +2,7 @@
 
 import copy
 import math
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any
@@ -124,6 +124,63 @@ DEFAULT_TOOL_SPECS: Mapping[str, ToolSpec] = MappingProxyType(
         ),
     }
 )
+
+
+def describe_tool_schemas(
+    allowed_tools: Iterable[str],
+    specs: Mapping[str, ToolSpec] = DEFAULT_TOOL_SPECS,
+) -> dict[str, dict[str, Any]]:
+    """Return authoritative argument schemas strictly for the given allowlisted tool names."""
+    valid_change_sources = sorted(s.value for s in ChangeSource)
+    window_desc = "optional object {start: RFC3339 string, end: RFC3339 string, step_s?: positive int}"
+    schemas: dict[str, dict[str, Any]] = {}
+    for raw_name in allowed_tools:
+        if not isinstance(raw_name, str):
+            continue
+        name = raw_name.strip()
+        spec = specs.get(name)
+        if spec is None:
+            continue
+        arg_types: dict[str, str] = {}
+        if name == "query_metrics":
+            arg_types["metric_name"] = "non-empty string (e.g. 'http_requests_total' or 'envoy_cluster_upstream_cx_overflow')"
+            arg_types["window"] = window_desc
+            arg_types["aggregations"] = "optional list of strings"
+        elif name == "query_logs":
+            arg_types["query"] = "non-empty string (e.g. '503' or 'error')"
+            arg_types["window"] = window_desc
+            arg_types["severity"] = "optional string"
+            arg_types["limit"] = "optional int (1..1000)"
+            arg_types["cursor"] = "optional string"
+        elif name == "get_trace":
+            arg_types["trace_id"] = "non-empty string"
+        elif name == "list_changes":
+            arg_types["sources"] = f"non-empty list using ONLY values from {valid_change_sources}"
+            arg_types["window"] = window_desc
+        elif name == "get_revision":
+            arg_types["revision_ref"] = "non-empty string"
+        elif name == "propose_attribution":
+            arg_types["entity"] = "non-empty string"
+            arg_types["mechanism"] = "non-empty string"
+            arg_types["reason"] = "non-empty string"
+        elif name == "propose_plan":
+            arg_types["actions"] = "non-empty list of objects {operation: string, target: string}"
+            arg_types["reason"] = "non-empty string"
+        elif name == "ask_operator":
+            arg_types["question"] = "non-empty string"
+            arg_types["reason"] = "non-empty string"
+        elif spec.category == ToolCategory.WRITE:
+            arg_types["target"] = "non-empty string"
+            arg_types["args"] = "JSON object"
+            arg_types["dry_run"] = "boolean"
+            arg_types["idempotency_key"] = "non-empty string"
+        schemas[name] = {
+            "category": spec.category.value,
+            "required_args": sorted(spec.required_args),
+            "optional_args": sorted(spec.optional_args),
+            "arg_types": arg_types,
+        }
+    return schemas
 
 
 @dataclass(frozen=True)

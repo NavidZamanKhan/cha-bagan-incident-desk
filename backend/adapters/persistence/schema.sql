@@ -233,8 +233,11 @@ CREATE TABLE IF NOT EXISTS platform_audit.verifications (
     disposition text NOT NULL CHECK (disposition IN ('pass', 'hold', 'fail', 'unknown')),
     remaining_gap text,
     policy_version text NOT NULL DEFAULT 'v0.1',
+    provenance jsonb NOT NULL DEFAULT '{}'::jsonb,
     recorded_at timestamptz NOT NULL DEFAULT now()
 );
+ALTER TABLE platform_audit.verifications
+    ADD COLUMN IF NOT EXISTS provenance jsonb NOT NULL DEFAULT '{}'::jsonb;
 
 CREATE TABLE IF NOT EXISTS platform_audit.incident_closures (
     closure_id text PRIMARY KEY,

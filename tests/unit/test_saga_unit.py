@@ -19,6 +19,7 @@ from backend.contracts import (
     Verification,
     VerificationDisposition,
 )
+from backend.domain.signals.verification import verify_recovery
 
 
 def _actor() -> Actor:
@@ -130,11 +131,12 @@ def test_saga_verification_keeps_cause_sync_and_symptom_distinct(tmp_path: Path)
     step = SagaActionStep("step_1", CommandRequest("reserve_action", "inc-v", "run-v",
                                                    target="ledger", payload={"k": 1}))
     res = coord.run_simulated_saga("saga-v1", "inc-v", "run-v", _actor(), (step,), snapshot=_snapshot())
-    assert res.saga.status == "completed"
+    assert res.saga.status == "verifying"
     assert res.saga.cause_removed is True
     assert res.saga.deployment_synced is None  # Still honestly None!
     assert res.saga.symptom_resolved is True
-    assert any(e["event_type"] == "recovery_verified" for e in store.events)
+    assert res.saga.failure_reason == "INSUFFICIENT_HOLD_OR_COVERAGE"
+    assert not any(e["event_type"] == "recovery_verified" for e in store.events)
 
 
 def test_saga_fails_closed_when_kill_enabled_or_guard_missing(tmp_path: Path):
@@ -149,6 +151,7 @@ def test_saga_fails_closed_when_kill_enabled_or_guard_missing(tmp_path: Path):
         kill_state_provider=lambda: {"kill_enabled": False, "version": 1},
         evaluate_guards=None, authoritative_guard=False, execution_mode="simulated",
     )
+    assert no_guard.verify_recovery is verify_recovery
     r1 = no_guard.run_simulated_saga("saga-ng", "inc-c", "run-c", _actor(), (step,), snapshot=_snapshot())
     assert r1.saga.status == "failed" and r1.saga.failure_reason == "SAFETY_GUARD_UNAVAILABLE"
     assert provider.snapshot_all() == []

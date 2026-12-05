@@ -1,6 +1,10 @@
 import type { ReactNode } from "react";
+import { Check, CircleAlert, Info, Minus, RotateCw, TriangleAlert, type LucideIcon } from "lucide-react";
+import { Alert } from "./ui/Alert.tsx";
+import { Badge, type BadgeTone } from "./ui/Badge.tsx";
+import { Button } from "./ui/Button.tsx";
 
-export type BadgeTone = "critical" | "warning" | "success" | "info" | "neutral";
+export type { BadgeTone } from "./ui/Badge.tsx";
 
 export type BadgeCategory =
   | "severity"
@@ -96,12 +100,12 @@ export interface StatusBadgeProps {
   tone?: BadgeTone;
 }
 
-const TONE_GLYPH: Record<BadgeTone, string> = {
-  critical: "!",
-  warning: "▲",
-  success: "✓",
-  info: "●",
-  neutral: "·",
+const TONE_ICON: Record<BadgeTone, LucideIcon> = {
+  critical: CircleAlert,
+  warning: TriangleAlert,
+  success: Check,
+  info: Info,
+  neutral: Minus,
 };
 
 export function StatusBadge({
@@ -112,13 +116,14 @@ export function StatusBadge({
 }: StatusBadgeProps) {
   const displayLabel = label && label.trim().length > 0 ? label : "Unknown";
   const resolvedTone = tone ?? resolveTone(label, category);
+  const Icon = TONE_ICON[resolvedTone];
 
   return (
-    <span className={`status-badge tone-${resolvedTone}`}>
-      <span aria-hidden="true">{TONE_GLYPH[resolvedTone]}</span>
+    <Badge tone={resolvedTone}>
+      <Icon aria-hidden="true" size={12} />
       {prefix ? <span className="status-badge-prefix">{prefix}:</span> : null}
       <span>{displayLabel}</span>
-    </span>
+    </Badge>
   );
 }
 
@@ -129,10 +134,10 @@ export interface DegradedBadgeProps {
 
 export function DegradedBadge({ status, reason }: DegradedBadgeProps) {
   return (
-    <div className="degraded-badge" role="status">
-      <strong>{status}</strong>
-      {reason ? <span>— {reason}</span> : null}
-    </div>
+    <Alert className="degraded-badge" role="status" tone="warning">
+      <TriangleAlert aria-hidden="true" size={15} />
+      <span><strong>{status}</strong>{reason ? ` · ${reason}` : null}</span>
+    </Alert>
   );
 }
 
@@ -157,7 +162,7 @@ export interface ErrorBannerProps {
 
 export function ErrorBanner({ error, message, detail, onRetry }: ErrorBannerProps) {
   return (
-    <div className="error-banner" role="alert">
+    <Alert className="error-banner" role="alert" tone="critical">
       <div className="error-banner-body">
         <div>
           <strong className="mono">{error}</strong>: {message}
@@ -165,11 +170,12 @@ export function ErrorBanner({ error, message, detail, onRetry }: ErrorBannerProp
         {detail ? <p className="error-banner-detail">{detail}</p> : null}
       </div>
       {onRetry ? (
-        <button type="button" className="btn-secondary" onClick={onRetry}>
+        <Button onClick={onRetry}>
+          <RotateCw aria-hidden="true" size={14} />
           Retry
-        </button>
+        </Button>
       ) : null}
-    </div>
+    </Alert>
   );
 }
 
