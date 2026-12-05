@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
-import type { DataSourceMode, DeskApiClient, ErrorBody, EventEnvelope, TrajectoryStep } from "@/api/index.ts";
+import type { DataSourceMode, DeskApiClient, ErrorBody, EventEnvelope, IncidentView, SliEvaluation, TrajectoryStep } from "@/api/index.ts";
+import { validateSliEvaluation } from "@/api/index.ts";
 import { normalizeApiError } from "@/state/deskStore.ts";
 import { parsePipelineSnapshot, type PipelineSnapshot } from "@/state/triageViewModel.ts";
 
@@ -67,4 +68,25 @@ export function usePipeline(client: DeskApiClient, mode: DataSourceMode, runId: 
     [client, mode, runId],
   );
   return result.error ? null : result.data;
+}
+
+/**
+ * The live backend keeps the measured SLI in the incident history ("observe" event), not in the view.
+ * If the view has no sli_summary, read it from there so section 1 shows the real numbers.
+ */
+export function useIncidentWithSli(client: DeskApiClient, incident: IncidentView | null): IncidentView | null {
+  const needsSli = incident != null && incident.sli_summary == null;
+  const result = useLoad<SliEvaluation | null>(
+    async (signal) => {
+      if (!incident || !needsSli) return null;
+      const { items } = await client.getHistory(incident.incident_id, { signal });
+      const observe = [...items].reverse().find((e) => e.payload?.stage === "observe" && e.event_type === "indicator_computed");
+      const raw = (observe?.payload?.summary as Record<string, unknown> | undefined)?.sli;
+      return raw ? validateSliEvaluation(raw, "history.observe.sli") : null;
+    },
+    null,
+    [client, incident?.incident_id, incident?.version, needsSli],
+  );
+  if (!incident || !needsSli || !result.data) return incident;
+  return { ...incident, sli_summary: result.data, budget: incident.budget ?? result.data.budget ?? null };
 }

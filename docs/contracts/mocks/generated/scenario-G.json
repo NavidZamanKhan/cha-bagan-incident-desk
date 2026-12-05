@@ -1,0 +1,844 @@
+{
+  "generated_by": "tools/export_mock_scenarios.py (real signals_real pipeline, in-memory store)",
+  "history": [
+    {
+      "actor": {
+        "role": "system",
+        "subject": "replay-intake"
+      },
+      "causation_id": null,
+      "correlation_id": "corr-e337b99858cc46b9bbf3a4ff9d8dfddb",
+      "entity_id": "inc-run-2dd3b629-f2b9-44ca-84fe-c1c67e17ca77",
+      "event_id": "evt-e0706d58-77e4-4891-bab3-ce390807a97a",
+      "event_type": "incident_detected",
+      "evidence_refs": [
+        "ev-run-2dd3b629-f2b9-44ca-84fe-c1c67e17ca77-metric-MET-G1",
+        "ev-run-2dd3b629-f2b9-44ca-84fe-c1c67e17ca77-metric-MET-G2",
+        "ev-run-2dd3b629-f2b9-44ca-84fe-c1c67e17ca77-metric-MET-G3",
+        "ev-run-2dd3b629-f2b9-44ca-84fe-c1c67e17ca77-metric-MET-G4"
+      ],
+      "occurred_at": "2026-12-05T02:26:07.352725+00:00",
+      "payload": {
+        "provenance": "fixture",
+        "provisional": true,
+        "run": {
+          "adapter_profile": "fixture-corrected",
+          "clock_mode": "replay",
+          "config_version": "contract-v0.1",
+          "dataset_ref": "corrected/scenario-G.compact.json",
+          "id": "run-2dd3b629-f2b9-44ca-84fe-c1c67e17ca77",
+          "mapped_window": {
+            "end": "2026-12-03T02:05:00+06:00",
+            "start": "2026-12-03T02:00:00+06:00",
+            "step_s": null
+          },
+          "original_window": {
+            "end": "2026-12-03T02:05:00+06:00",
+            "start": "2026-12-03T02:00:00+06:00",
+            "step_s": null
+          },
+          "reading": "corrected",
+          "seed": 20261203,
+          "source_hash": "4c1e21b788f518841ca860066600978dc4bc73a06682df96c225be5618e1cac7",
+          "status": "degraded"
+        },
+        "service": "payments-api",
+        "trace_id": "902d148d88d449188c25077d092eba94"
+      },
+      "recorded_at": "2026-12-05T02:26:07.352725+00:00",
+      "run_id": "run-2dd3b629-f2b9-44ca-84fe-c1c67e17ca77",
+      "schema_version": 1,
+      "stream_id": "inc-run-2dd3b629-f2b9-44ca-84fe-c1c67e17ca77",
+      "stream_version": 1
+    },
+    {
+      "actor": {
+        "role": "system",
+        "subject": "pipeline"
+      },
+      "causation_id": null,
+      "correlation_id": "corr-e337b99858cc46b9bbf3a4ff9d8dfddb",
+      "entity_id": "inc-run-2dd3b629-f2b9-44ca-84fe-c1c67e17ca77",
+      "event_id": "evt-eca8c288-1c31-46b1-b51f-8e87d5223cf1",
+      "event_type": "evidence_linked",
+      "evidence_refs": [
+        "ev-run-2dd3b629-f2b9-44ca-84fe-c1c67e17ca77-metric-MET-G1",
+        "ev-run-2dd3b629-f2b9-44ca-84fe-c1c67e17ca77-metric-MET-G2",
+        "ev-run-2dd3b629-f2b9-44ca-84fe-c1c67e17ca77-metric-MET-G3",
+        "ev-run-2dd3b629-f2b9-44ca-84fe-c1c67e17ca77-metric-MET-G4"
+      ],
+      "occurred_at": "2026-12-02T20:05:00Z",
+      "payload": {
+        "gaps": [],
+        "reason": null,
+        "simulated": false,
+        "source": "fixture",
+        "stage": "collect",
+        "stage_status": "complete",
+        "summary": {
+          "evidence_count": 4,
+          "normalization_source": "integrated",
+          "normalized_count": 30000
+        },
+        "trace_id": "902d148d88d449188c25077d092eba94"
+      },
+      "recorded_at": "2026-12-05T02:26:07Z",
+      "run_id": "run-2dd3b629-f2b9-44ca-84fe-c1c67e17ca77",
+      "schema_version": 1,
+      "stream_id": "inc-run-2dd3b629-f2b9-44ca-84fe-c1c67e17ca77",
+      "stream_version": 2
+    },
+    {
+      "actor": {
+        "role": "system",
+        "subject": "pipeline"
+      },
+      "causation_id": null,
+      "correlation_id": "corr-e337b99858cc46b9bbf3a4ff9d8dfddb",
+      "entity_id": "inc-run-2dd3b629-f2b9-44ca-84fe-c1c67e17ca77",
+      "event_id": "evt-013a066a-7a96-4989-b930-513c37da4037",
+      "event_type": "indicator_computed",
+      "evidence_refs": [],
+      "occurred_at": "2026-12-02T20:05:00Z",
+      "payload": {
+        "gaps": [],
+        "reason": null,
+        "simulated": false,
+        "source": "integrated",
+        "stage": "observe",
+        "stage_status": "complete",
+        "summary": {
+          "bad": 4260,
+          "coverage": 1.0,
+          "good": 25740,
+          "quality": "measured",
+          "sli": {
+            "bad": 4260,
+            "budget": {
+              "allowance": 259200.00000000023,
+              "basis": "projected",
+              "horizon_s": 2592000,
+              "remaining": 254940.00000000023,
+              "spent": 4260.0
+            },
+            "config_version": "contract-v0.1",
+            "counterfactuals": [
+              {
+                "bad": 4260,
+                "good": 25740,
+                "label": "no exclusions (dashboard)",
+                "rate": 0.142,
+                "total": 30000
+              },
+              {
+                "bad": 4260,
+                "good": 25740,
+                "label": "without canary-route",
+                "rate": 0.142,
+                "total": 30000
+              },
+              {
+                "bad": 4260,
+                "good": 25740,
+                "label": "without mesh-local-rate-limit",
+                "rate": 0.142,
+                "total": 30000
+              },
+              {
+                "bad": 4260,
+                "good": 25740,
+                "label": "without retried-attempt",
+                "rate": 0.142,
+                "total": 30000
+              }
+            ],
+            "coverage": 1.0,
+            "exclusions": [
+              {
+                "removed_bad": 0,
+                "removed_total": 0,
+                "rule": "canary-route"
+              },
+              {
+                "removed_bad": 0,
+                "removed_total": 0,
+                "rule": "mesh-local-rate-limit"
+              },
+              {
+                "removed_bad": 0,
+                "removed_total": 0,
+                "rule": "retried-attempt"
+              }
+            ],
+            "good": 25740,
+            "id": "sli-run-2dd3b629-f2b9-44ca-84fe-c1c67e17ca77",
+            "method": "occurrences",
+            "objective": 0.999,
+            "quality": "measured",
+            "scope": {
+              "cluster": null,
+              "environment": "fixture-replay",
+              "merchant": null,
+              "pod": null,
+              "reporter": null,
+              "route": null,
+              "service": "payments-api",
+              "subset": null
+            },
+            "tiers": [
+              {
+                "action": "page",
+                "bad_long": null,
+                "bad_short": 4260,
+                "burn_long": null,
+                "burn_short": 141.99999999999986,
+                "good_long": null,
+                "good_short": 25740,
+                "long_window_s": 3600,
+                "page_decision": null,
+                "short_window_s": 300,
+                "threshold": 14.4,
+                "tier_name": "tier-1",
+                "total_long": null,
+                "total_short": 30000
+              },
+              {
+                "action": "page",
+                "bad_long": null,
+                "bad_short": null,
+                "burn_long": null,
+                "burn_short": null,
+                "good_long": null,
+                "good_short": null,
+                "long_window_s": 21600,
+                "page_decision": null,
+                "short_window_s": 1800,
+                "threshold": 6.0,
+                "tier_name": "tier-2",
+                "total_long": null,
+                "total_short": null
+              },
+              {
+                "action": "page",
+                "bad_long": null,
+                "bad_short": null,
+                "burn_long": null,
+                "burn_short": null,
+                "good_long": null,
+                "good_short": null,
+                "long_window_s": 86400,
+                "page_decision": null,
+                "short_window_s": 7200,
+                "threshold": 3.0,
+                "tier_name": "tier-3",
+                "total_long": null,
+                "total_short": null
+              },
+              {
+                "action": "page",
+                "bad_long": null,
+                "bad_short": null,
+                "burn_long": null,
+                "burn_short": null,
+                "good_long": null,
+                "good_short": null,
+                "long_window_s": 259200,
+                "page_decision": null,
+                "short_window_s": 21600,
+                "threshold": 1.0,
+                "tier_name": "tier-4",
+                "total_long": null,
+                "total_short": null
+              }
+            ],
+            "total": 30000,
+            "unit": "requests",
+            "window": {
+              "end": "2026-12-03T02:05:00+06:00",
+              "start": "2026-12-03T02:00:00+06:00",
+              "step_s": null
+            }
+          },
+          "sli_id": "sli-run-2dd3b629-f2b9-44ca-84fe-c1c67e17ca77",
+          "total": 30000
+        },
+        "trace_id": "902d148d88d449188c25077d092eba94"
+      },
+      "recorded_at": "2026-12-05T02:26:08Z",
+      "run_id": "run-2dd3b629-f2b9-44ca-84fe-c1c67e17ca77",
+      "schema_version": 1,
+      "stream_id": "inc-run-2dd3b629-f2b9-44ca-84fe-c1c67e17ca77",
+      "stream_version": 3
+    },
+    {
+      "actor": {
+        "role": "system",
+        "subject": "pipeline"
+      },
+      "causation_id": null,
+      "correlation_id": "corr-e337b99858cc46b9bbf3a4ff9d8dfddb",
+      "entity_id": "inc-run-2dd3b629-f2b9-44ca-84fe-c1c67e17ca77",
+      "event_id": "evt-68c71aa0-e3c3-4ab1-a994-36f0b67fd911",
+      "event_type": "evidence_linked",
+      "evidence_refs": [
+        "ev-run-2dd3b629-f2b9-44ca-84fe-c1c67e17ca77-change-62e82a2b1d03",
+        "ev-run-2dd3b629-f2b9-44ca-84fe-c1c67e17ca77-change-24fe13e62dad",
+        "ev-run-2dd3b629-f2b9-44ca-84fe-c1c67e17ca77-metric-c3db5c20904e",
+        "ev-run-2dd3b629-f2b9-44ca-84fe-c1c67e17ca77-metric-bdd4c9af1942",
+        "ev-run-2dd3b629-f2b9-44ca-84fe-c1c67e17ca77-metric-a7b9ffe246ab",
+        "ev-run-2dd3b629-f2b9-44ca-84fe-c1c67e17ca77-metric-61776d41b751",
+        "ev-run-2dd3b629-f2b9-44ca-84fe-c1c67e17ca77-span-dccd34480a38",
+        "ev-run-2dd3b629-f2b9-44ca-84fe-c1c67e17ca77-span-1f617f063770"
+      ],
+      "occurred_at": "2026-12-02T20:05:00Z",
+      "payload": {
+        "evidence_gaps": [
+          {
+            "code": "SOURCE_NOT_IN_FIXTURE",
+            "retryable": false,
+            "source": "changes:feature_flag"
+          },
+          {
+            "code": "SOURCE_NOT_IN_FIXTURE",
+            "retryable": false,
+            "source": "changes:gitops"
+          },
+          {
+            "code": "SOURCE_NOT_IN_FIXTURE",
+            "retryable": false,
+            "source": "changes:k8s_audit"
+          },
+          {
+            "code": "SPAN_TIMING_UNMEASURED",
+            "retryable": false,
+            "source": "fixture-corrected:traces_port"
+          },
+          {
+            "code": "SPAN_TIMING_UNMEASURED",
+            "retryable": false,
+            "source": "fixture-corrected:traces_port"
+          },
+          {
+            "code": "EXEMPLARS_UNAVAILABLE",
+            "retryable": false,
+            "source": "fixture:corrected/scenario-G.compact.json"
+          },
+          {
+            "code": "LONG_WINDOW_MISSING",
+            "retryable": false,
+            "source": "sli:sli-run-2dd3b629-f2b9-44ca-84fe-c1c67e17ca77"
+          }
+        ],
+        "evidence_provenance": [
+          {
+            "adapter": "fixture-corrected",
+            "id": "ev-run-2dd3b629-f2b9-44ca-84fe-c1c67e17ca77-change-62e82a2b1d03",
+            "kind": "change",
+            "quality": "measured",
+            "raw_digest": "62e82a2b1d03c17cad7d4d884085fff400566328ebbb78f424412f4299231554",
+            "source_ref": "CFG-014"
+          },
+          {
+            "adapter": "fixture-corrected",
+            "id": "ev-run-2dd3b629-f2b9-44ca-84fe-c1c67e17ca77-change-24fe13e62dad",
+            "kind": "change",
+            "quality": "measured",
+            "raw_digest": "24fe13e62dad8278baa08012aca533e43900fca7d7ef7e18e62b456d7987db63",
+            "source_ref": "CFG-014b"
+          },
+          {
+            "adapter": "fixture-corrected",
+            "id": "ev-run-2dd3b629-f2b9-44ca-84fe-c1c67e17ca77-metric-c3db5c20904e",
+            "kind": "metric",
+            "quality": "measured",
+            "raw_digest": "c3db5c20904eec1a477eacdfaf229fb68bb4a61476e804661a2b2972e8a83349",
+            "source_ref": "fixture:corrected/scenario-G.compact.json#metric_series/MET-G1"
+          },
+          {
+            "adapter": "fixture-corrected",
+            "id": "ev-run-2dd3b629-f2b9-44ca-84fe-c1c67e17ca77-metric-bdd4c9af1942",
+            "kind": "metric",
+            "quality": "measured",
+            "raw_digest": "bdd4c9af1942c0f5517adabbd257306fef4b824ee1cd8c54b300ee5e35304561",
+            "source_ref": "fixture:corrected/scenario-G.compact.json#metric_series/MET-G2"
+          },
+          {
+            "adapter": "fixture-corrected",
+            "id": "ev-run-2dd3b629-f2b9-44ca-84fe-c1c67e17ca77-metric-a7b9ffe246ab",
+            "kind": "metric",
+            "quality": "measured",
+            "raw_digest": "a7b9ffe246ab09b1ca6a101eaeb838d8becac701ba3269aa0034aec7937bcecd",
+            "source_ref": "fixture:corrected/scenario-G.compact.json#metric_series/MET-G3"
+          },
+          {
+            "adapter": "fixture-corrected",
+            "id": "ev-run-2dd3b629-f2b9-44ca-84fe-c1c67e17ca77-metric-61776d41b751",
+            "kind": "metric",
+            "quality": "measured",
+            "raw_digest": "61776d41b7515dd959f1afd56789c7dd9a41f87abc2ff2d7bdc4842aa03ce699",
+            "source_ref": "fixture:corrected/scenario-G.compact.json#metric_series/MET-G4"
+          },
+          {
+            "adapter": "fixture-corrected",
+            "id": "ev-run-2dd3b629-f2b9-44ca-84fe-c1c67e17ca77-span-dccd34480a38",
+            "kind": "span",
+            "quality": "partial",
+            "raw_digest": "dccd34480a38251bdec1c07f916eb3a75f507a469cd6b1aadb47c23718b779e9",
+            "source_ref": "derived:span:tr-g01/spn-g1"
+          },
+          {
+            "adapter": "fixture-corrected",
+            "id": "ev-run-2dd3b629-f2b9-44ca-84fe-c1c67e17ca77-span-1f617f063770",
+            "kind": "span",
+            "quality": "partial",
+            "raw_digest": "1f617f0637702c2a19459c69cc4a4c4d3539e7837833ccbaebc52c0975962ea2",
+            "source_ref": "derived:span:tr-g02/g2-srv"
+          }
+        ],
+        "gaps": [
+          "SOURCE_NOT_IN_FIXTURE",
+          "SOURCE_NOT_IN_FIXTURE",
+          "SOURCE_NOT_IN_FIXTURE",
+          "SPAN_TIMING_UNMEASURED",
+          "SPAN_TIMING_UNMEASURED",
+          "EXEMPLARS_UNAVAILABLE",
+          "LONG_WINDOW_MISSING"
+        ],
+        "learning_review": {
+          "baseline_ref": "evt-68c71aa0-e3c3-4ab1-a994-36f0b67fd911:SPAN_TIMING_UNMEASURED",
+          "bundle_event_id": "evt-68c71aa0-e3c3-4ab1-a994-36f0b67fd911",
+          "contradictory_evidence": false,
+          "correction_ref": null,
+          "evidence_path_errors": [],
+          "evidence_path_valid": true,
+          "options": [
+            {
+              "evidence_refs": [
+                "ev-run-2dd3b629-f2b9-44ca-84fe-c1c67e17ca77-span-1f617f063770",
+                "ev-run-2dd3b629-f2b9-44ca-84fe-c1c67e17ca77-span-dccd34480a38"
+              ],
+              "gap": "SPAN_TIMING_UNMEASURED",
+              "question": "Can you provide measured span timestamps for the affected trace?",
+              "ref": "evt-68c71aa0-e3c3-4ab1-a994-36f0b67fd911:SPAN_TIMING_UNMEASURED"
+            }
+          ],
+          "scope": {
+            "cluster": null,
+            "environment": "fixture-replay",
+            "merchant": null,
+            "pod": null,
+            "reporter": null,
+            "route": null,
+            "service": "payments-api",
+            "subset": null
+          },
+          "selected_ref": "evt-68c71aa0-e3c3-4ab1-a994-36f0b67fd911:SPAN_TIMING_UNMEASURED"
+        },
+        "reason": null,
+        "simulated": false,
+        "source": "integrated",
+        "stage": "correlate",
+        "stage_status": "complete",
+        "summary": {
+          "bundle_id": "eb-run-2dd3b629-f2b9-44ca-84fe-c1c67e17ca77-b89e848492bd",
+          "evidence_count": 8
+        },
+        "trace_id": "902d148d88d449188c25077d092eba94"
+      },
+      "recorded_at": "2026-12-05T02:26:08Z",
+      "run_id": "run-2dd3b629-f2b9-44ca-84fe-c1c67e17ca77",
+      "schema_version": 1,
+      "stream_id": "inc-run-2dd3b629-f2b9-44ca-84fe-c1c67e17ca77",
+      "stream_version": 4
+    },
+    {
+      "actor": {
+        "role": "system",
+        "subject": "pipeline"
+      },
+      "causation_id": null,
+      "correlation_id": "corr-e337b99858cc46b9bbf3a4ff9d8dfddb",
+      "entity_id": "inc-run-2dd3b629-f2b9-44ca-84fe-c1c67e17ca77",
+      "event_id": "evt-09b81c41-da9a-4aaf-b25c-cc4317465c0e",
+      "event_type": "severity_changed",
+      "evidence_refs": [
+        "ev-run-2dd3b629-f2b9-44ca-84fe-c1c67e17ca77-change-62e82a2b1d03",
+        "ev-run-2dd3b629-f2b9-44ca-84fe-c1c67e17ca77-change-24fe13e62dad",
+        "ev-run-2dd3b629-f2b9-44ca-84fe-c1c67e17ca77-metric-c3db5c20904e",
+        "ev-run-2dd3b629-f2b9-44ca-84fe-c1c67e17ca77-metric-bdd4c9af1942",
+        "ev-run-2dd3b629-f2b9-44ca-84fe-c1c67e17ca77-metric-a7b9ffe246ab",
+        "ev-run-2dd3b629-f2b9-44ca-84fe-c1c67e17ca77-metric-61776d41b751",
+        "ev-run-2dd3b629-f2b9-44ca-84fe-c1c67e17ca77-span-dccd34480a38",
+        "ev-run-2dd3b629-f2b9-44ca-84fe-c1c67e17ca77-span-1f617f063770"
+      ],
+      "occurred_at": "2026-12-02T20:05:00Z",
+      "payload": {
+        "affected_routes": [
+          "/v1/payments/charge",
+          "/v1/payments/refund",
+          "/v1/payments/status"
+        ],
+        "bundle_id": "eb-run-2dd3b629-f2b9-44ca-84fe-c1c67e17ca77-b89e848492bd",
+        "gaps": [],
+        "impact": {
+          "amplification": 1.0,
+          "attempts": 30000,
+          "merchant_count": null,
+          "observed": "Internal 4260/30000 attempts failed (14.20%); user-visible 4260/30000 (14.20%).",
+          "potential": "30-day budget gone in about 0.2 days at this rate",
+          "users_failed_requests": 4260
+        },
+        "reason": null,
+        "severity": "SEV-1",
+        "severity_reason": "User-visible burn 142.0x >= page threshold 14.4x (tier-1, short window; long window unknown).",
+        "simulated": false,
+        "sli_ref": "sli-run-2dd3b629-f2b9-44ca-84fe-c1c67e17ca77",
+        "source": "integrated",
+        "stage": "impact",
+        "stage_status": "complete",
+        "summary": {},
+        "trace_id": "902d148d88d449188c25077d092eba94"
+      },
+      "recorded_at": "2026-12-05T02:26:08Z",
+      "run_id": "run-2dd3b629-f2b9-44ca-84fe-c1c67e17ca77",
+      "schema_version": 1,
+      "stream_id": "inc-run-2dd3b629-f2b9-44ca-84fe-c1c67e17ca77",
+      "stream_version": 5
+    },
+    {
+      "actor": {
+        "role": "system",
+        "subject": "pipeline"
+      },
+      "causation_id": null,
+      "correlation_id": "corr-e337b99858cc46b9bbf3a4ff9d8dfddb",
+      "entity_id": "inc-run-2dd3b629-f2b9-44ca-84fe-c1c67e17ca77",
+      "event_id": "evt-992c2245-8fb4-473e-9e6d-be5536a7fe36",
+      "event_type": "stage_stopped",
+      "evidence_refs": [],
+      "occurred_at": "2026-12-02T20:05:00Z",
+      "payload": {
+        "gaps": [
+          "ATTRIBUTOR_UNAVAILABLE"
+        ],
+        "reason": "ATTRIBUTOR_UNAVAILABLE",
+        "simulated": false,
+        "source": "integrated",
+        "stage": "attribute",
+        "stage_status": "stopped",
+        "summary": {},
+        "trace_id": "902d148d88d449188c25077d092eba94"
+      },
+      "recorded_at": "2026-12-05T02:26:08Z",
+      "run_id": "run-2dd3b629-f2b9-44ca-84fe-c1c67e17ca77",
+      "schema_version": 1,
+      "stream_id": "inc-run-2dd3b629-f2b9-44ca-84fe-c1c67e17ca77",
+      "stream_version": 6
+    }
+  ],
+  "incident": {
+    "allowed_actions": [],
+    "as_of": "2026-12-05T02:26:08Z",
+    "attribution": null,
+    "budget": {
+      "allowance": 259200.00000000023,
+      "basis": "projected",
+      "horizon_s": 2592000,
+      "remaining": 254940.00000000023,
+      "spent": 4260.0
+    },
+    "decision": "pending",
+    "degraded_sources": [],
+    "gaps": [
+      "INVESTIGATION_ENGINE_PENDING"
+    ],
+    "impact": {
+      "amplification": 1.0,
+      "attempts": 30000,
+      "merchant_count": null,
+      "observed": "Internal 4260/30000 attempts failed (14.20%); user-visible 4260/30000 (14.20%).",
+      "potential": "30-day budget gone in about 0.2 days at this rate",
+      "users_failed_requests": 4260
+    },
+    "incident_id": "inc-run-2dd3b629-f2b9-44ca-84fe-c1c67e17ca77",
+    "lifecycle": "DETECTED",
+    "plans": [],
+    "processing": "degraded",
+    "run_id": "run-2dd3b629-f2b9-44ca-84fe-c1c67e17ca77",
+    "scope": {
+      "cluster": null,
+      "environment": "fixture-replay",
+      "merchant": null,
+      "pod": null,
+      "reporter": null,
+      "route": null,
+      "service": "payments-api",
+      "subset": null
+    },
+    "severity": "SEV-1",
+    "severity_reason": "User-visible burn 142.0x >= page threshold 14.4x (tier-1, short window; long window unknown).",
+    "sli_refs": [
+      "sli-run-2dd3b629-f2b9-44ca-84fe-c1c67e17ca77"
+    ],
+    "verification": null,
+    "version": 6
+  },
+  "run": {
+    "adapter_profile": "fixture-corrected",
+    "clock_mode": "replay",
+    "config_version": "contract-v0.1",
+    "dataset_ref": "corrected/scenario-G.compact.json",
+    "detail": "Intake persisted; signal and investigation engines pending",
+    "id": "run-2dd3b629-f2b9-44ca-84fe-c1c67e17ca77",
+    "incident_id": "inc-run-2dd3b629-f2b9-44ca-84fe-c1c67e17ca77",
+    "mapped_window": {
+      "end": "2026-12-03T02:05:00+06:00",
+      "start": "2026-12-03T02:00:00+06:00",
+      "step_s": null
+    },
+    "original_window": {
+      "end": "2026-12-03T02:05:00+06:00",
+      "start": "2026-12-03T02:00:00+06:00",
+      "step_s": null
+    },
+    "pipeline": {
+      "remediation_enabled": false,
+      "stages": [
+        {
+          "event_id": "evt-eca8c288-1c31-46b1-b51f-8e87d5223cf1",
+          "gaps": [],
+          "reason": null,
+          "source": "fixture",
+          "stage": "collect",
+          "status": "complete"
+        },
+        {
+          "event_id": "evt-013a066a-7a96-4989-b930-513c37da4037",
+          "gaps": [],
+          "reason": null,
+          "source": "integrated",
+          "stage": "observe",
+          "status": "complete"
+        },
+        {
+          "event_id": "evt-68c71aa0-e3c3-4ab1-a994-36f0b67fd911",
+          "gaps": [
+            "SOURCE_NOT_IN_FIXTURE",
+            "SOURCE_NOT_IN_FIXTURE",
+            "SOURCE_NOT_IN_FIXTURE",
+            "SPAN_TIMING_UNMEASURED",
+            "SPAN_TIMING_UNMEASURED",
+            "EXEMPLARS_UNAVAILABLE",
+            "LONG_WINDOW_MISSING"
+          ],
+          "reason": null,
+          "source": "integrated",
+          "stage": "correlate",
+          "status": "complete"
+        },
+        {
+          "event_id": "evt-992c2245-8fb4-473e-9e6d-be5536a7fe36",
+          "gaps": [
+            "ATTRIBUTOR_UNAVAILABLE"
+          ],
+          "reason": "ATTRIBUTOR_UNAVAILABLE",
+          "source": "integrated",
+          "stage": "attribute",
+          "status": "stopped"
+        },
+        {
+          "event_id": null,
+          "gaps": [],
+          "reason": null,
+          "source": null,
+          "stage": "decide",
+          "status": "blocked"
+        },
+        {
+          "event_id": null,
+          "gaps": [],
+          "reason": null,
+          "source": null,
+          "stage": "remediate",
+          "status": "blocked"
+        },
+        {
+          "event_id": null,
+          "gaps": [],
+          "reason": null,
+          "source": null,
+          "stage": "verify",
+          "status": "blocked"
+        },
+        {
+          "event_id": null,
+          "gaps": [],
+          "reason": null,
+          "source": null,
+          "stage": "learn",
+          "status": "blocked"
+        }
+      ],
+      "termination_reason": "ATTRIBUTOR_UNAVAILABLE"
+    },
+    "provisional": true,
+    "reading": "corrected",
+    "replayed": false,
+    "seed": 20261203,
+    "source_hash": "4c1e21b788f518841ca860066600978dc4bc73a06682df96c225be5618e1cac7",
+    "status": "degraded",
+    "store_mode": "non-durable-memory"
+  },
+  "scenario": {
+    "dataset_ref": "corrected/scenario-G.compact.json",
+    "id": "G",
+    "title": "A self-healing controller fights back"
+  },
+  "sli": {
+    "bad": 4260,
+    "budget": {
+      "allowance": 259200.00000000023,
+      "basis": "projected",
+      "horizon_s": 2592000,
+      "remaining": 254940.00000000023,
+      "spent": 4260.0
+    },
+    "config_version": "contract-v0.1",
+    "counterfactuals": [
+      {
+        "bad": 4260,
+        "good": 25740,
+        "label": "no exclusions (dashboard)",
+        "rate": 0.142,
+        "total": 30000
+      },
+      {
+        "bad": 4260,
+        "good": 25740,
+        "label": "without canary-route",
+        "rate": 0.142,
+        "total": 30000
+      },
+      {
+        "bad": 4260,
+        "good": 25740,
+        "label": "without mesh-local-rate-limit",
+        "rate": 0.142,
+        "total": 30000
+      },
+      {
+        "bad": 4260,
+        "good": 25740,
+        "label": "without retried-attempt",
+        "rate": 0.142,
+        "total": 30000
+      }
+    ],
+    "coverage": 1.0,
+    "exclusions": [
+      {
+        "removed_bad": 0,
+        "removed_total": 0,
+        "rule": "canary-route"
+      },
+      {
+        "removed_bad": 0,
+        "removed_total": 0,
+        "rule": "mesh-local-rate-limit"
+      },
+      {
+        "removed_bad": 0,
+        "removed_total": 0,
+        "rule": "retried-attempt"
+      }
+    ],
+    "good": 25740,
+    "id": "sli-run-2dd3b629-f2b9-44ca-84fe-c1c67e17ca77",
+    "method": "occurrences",
+    "objective": 0.999,
+    "quality": "measured",
+    "scope": {
+      "cluster": null,
+      "environment": "fixture-replay",
+      "merchant": null,
+      "pod": null,
+      "reporter": null,
+      "route": null,
+      "service": "payments-api",
+      "subset": null
+    },
+    "tiers": [
+      {
+        "action": "page",
+        "bad_long": null,
+        "bad_short": 4260,
+        "burn_long": null,
+        "burn_short": 141.99999999999986,
+        "good_long": null,
+        "good_short": 25740,
+        "long_window_s": 3600,
+        "page_decision": null,
+        "short_window_s": 300,
+        "threshold": 14.4,
+        "tier_name": "tier-1",
+        "total_long": null,
+        "total_short": 30000
+      },
+      {
+        "action": "page",
+        "bad_long": null,
+        "bad_short": null,
+        "burn_long": null,
+        "burn_short": null,
+        "good_long": null,
+        "good_short": null,
+        "long_window_s": 21600,
+        "page_decision": null,
+        "short_window_s": 1800,
+        "threshold": 6.0,
+        "tier_name": "tier-2",
+        "total_long": null,
+        "total_short": null
+      },
+      {
+        "action": "page",
+        "bad_long": null,
+        "bad_short": null,
+        "burn_long": null,
+        "burn_short": null,
+        "good_long": null,
+        "good_short": null,
+        "long_window_s": 86400,
+        "page_decision": null,
+        "short_window_s": 7200,
+        "threshold": 3.0,
+        "tier_name": "tier-3",
+        "total_long": null,
+        "total_short": null
+      },
+      {
+        "action": "page",
+        "bad_long": null,
+        "bad_short": null,
+        "burn_long": null,
+        "burn_short": null,
+        "good_long": null,
+        "good_short": null,
+        "long_window_s": 259200,
+        "page_decision": null,
+        "short_window_s": 21600,
+        "threshold": 1.0,
+        "tier_name": "tier-4",
+        "total_long": null,
+        "total_short": null
+      }
+    ],
+    "total": 30000,
+    "unit": "requests",
+    "window": {
+      "end": "2026-12-03T02:05:00+06:00",
+      "start": "2026-12-03T02:00:00+06:00",
+      "step_s": null
+    }
+  }
+}

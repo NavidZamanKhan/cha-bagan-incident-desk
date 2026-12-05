@@ -17,7 +17,9 @@ export function formatCount(value: number | null | undefined): string {
 export function formatBurn(value: number | null | undefined): string {
   if (value == null || !Number.isFinite(value)) return EMPTY;
   // Whole numbers stay whole (142×); otherwise keep one decimal so 14.4× is not shown as 14×.
-  const text = Number.isInteger(value) ? String(value) : value >= 100 ? String(Math.round(value)) : value.toFixed(1);
+  // Round to one decimal first, so 39.9999 shows as 40× and 14.4 stays 14.4×.
+  const r = value >= 100 ? Math.round(value) : Math.round(value * 10) / 10;
+  const text = Number.isInteger(r) ? String(r) : r.toFixed(1);
   return `${text}×`;
 }
 

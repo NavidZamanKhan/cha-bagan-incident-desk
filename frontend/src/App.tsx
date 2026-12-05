@@ -72,7 +72,7 @@ export default function App() {
       createDeskApiClient(dataMode, {
         baseUrl: apiBaseUrl,
         getAuthToken: getBearerToken,
-      }),
+      }, { includeGenerated: true }),
     [dataMode, apiBaseUrl],
   );
 
