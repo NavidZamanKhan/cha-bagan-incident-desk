@@ -121,7 +121,8 @@ from backend.contracts import (
     VerifyRecoveryFn,
     canonical_payload_digest,
 )
-from backend.domain.safety import evaluate_guards, plan_recovery
+from backend.domain.safety import evaluate_guards
+from backend.domain.safety.plan import plan_recovery
 from backend.domain.signals.impact import measure_impact
 from backend.intelligence.agent.brief import build_incident_brief
 from backend.intelligence.agent.pir import format_pir_markdown

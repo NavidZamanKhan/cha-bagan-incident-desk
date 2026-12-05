@@ -19,6 +19,18 @@ export const IncidentHero = forwardRef<HTMLHeadingElement, IncidentHeroProps>(fu
   const rate = errorRate(incident);
   const tier = worstTier(incident);
   const proposed = incident.attribution?.decision === "proposed";
+  const provenance = incident.provenance ?? incident.telemetry_source ??
+    (incident.scope.environment === "synthetic-generated" ? "synthetic_generated" :
+      incident.scope.environment === "fixture-replay" ? "fixture" : undefined);
+  const provenanceLabel =
+    provenance === "synthetic_generated"
+      ? "Synthetic Generated"
+      : provenance === "fixture_replay" || provenance === "fixture"
+        ? "Fixture Replay"
+        : provenance === "live" ? "Live Production"
+        : provenance
+          ? humanize(provenance)
+          : null;
 
   return (
     <section className="flex flex-wrap items-end justify-between gap-7 rounded-2xl bg-card p-7 ring-1 ring-border sm:px-8">
@@ -28,6 +40,11 @@ export const IncidentHero = forwardRef<HTMLHeadingElement, IncidentHeroProps>(fu
           <Badge variant="secondary" className="h-6 rounded-md px-2.5 text-[13px] font-semibold">
             {humanize(incident.lifecycle.toLowerCase())}
           </Badge>
+          {provenanceLabel ? (
+            <Badge variant="outline" className="h-6 rounded-md px-2.5 text-[13px] font-semibold">
+              {provenanceLabel}
+            </Badge>
+          ) : null}
           {proposed ? (
             <Badge className="h-6 rounded-md bg-hold px-2.5 text-[13px] font-semibold text-hold-foreground ring-1 ring-hold-border">
               AI proposal, not confirmed

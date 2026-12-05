@@ -23,6 +23,36 @@ function jsonResponse(body: unknown, status = 200): Response {
   });
 }
 
+test("generative brief and learning correction use the live wire shapes", async () => {
+  const brief = {
+    incident_id: "inc-1", run_id: "run-1", provenance: "synthetic_generated",
+    generated_by: "deterministic", as_of: "2026-12-05T02:00:00Z", version: 4,
+    problem: "Requests failed", impact: "Measured impact", cause: "Attribution unavailable",
+    next_action: "Review evidence", uncertainty: ["Trace missing"], evidence_refs: ["ev-1"],
+  };
+  const correction = {
+    id: "corr-1", reviewer: "operator", rationale: "Check the missing trace", version: 5,
+    valid_from: brief.as_of, before: { ref: "before" }, after: { ref: "after" },
+    scope: { environment: "synthetic-generated" }, evidence_refs: ["ev-1"],
+    feature_signature: "evidence-review", supersedes: null,
+  };
+  const live = new HttpDeskApiClient({ fetchImpl: async (url, init) => {
+    if (String(url).endsWith("/brief")) return jsonResponse(brief);
+    assert.ok(String(url).endsWith("/incidents/inc-1/learning/corrections"));
+    assert.equal(init?.method, "POST");
+    assert.equal(new Headers(init?.headers).get("If-Match"), "4");
+    assert.equal(new Headers(init?.headers).get("Idempotency-Key"), "corr-key");
+    return jsonResponse(correction, 201);
+  } });
+  assert.equal((await live.getIncidentBrief("inc-1")).problem, brief.problem);
+  const request = { before_ref: "before", after_ref: "after", rationale: correction.rationale,
+    evidence_refs: correction.evidence_refs };
+  assert.deepEqual(await live.submitCorrection("inc-1", request, 4, "corr-key"), correction);
+  const invalid = new HttpDeskApiClient({ fetchImpl: async () => jsonResponse({ ...brief, problem: {} }) });
+  await assert.rejects(() => invalid.getIncidentBrief("inc-1"), (error) =>
+    error instanceof ApiError && error.detail.includes("incident_brief.problem"));
+});
+
 test("live action previews never reach the side-effecting admission route", async () => {
   let requests = 0;
   const live = new HttpDeskApiClient({ fetchImpl: async () => {
@@ -208,9 +238,9 @@ test("live mode never falls back to mock, never auto-retries mutations, and pres
 
 test("live mode clearly distinguishes unavailable endpoints and supports request cancellation", async () => {
   assert.equal(API_ENDPOINT_CATALOG.platform.status, "implemented");
-  assert.equal(API_ENDPOINT_CATALOG.review.status, "pending_backend");
+  assert.equal(API_ENDPOINT_CATALOG.review.status, "implemented");
 
-  // 404 on a pending_backend route surfaces ENDPOINT_UNAVAILABLE without fabricating 200
+  // A route-level 404 from an older backend surfaces ENDPOINT_UNAVAILABLE without fabricating 200
   const pendingClient = new HttpDeskApiClient({
     fetchImpl: async () => jsonResponse({ detail: "Not Found" }, 404),
   });

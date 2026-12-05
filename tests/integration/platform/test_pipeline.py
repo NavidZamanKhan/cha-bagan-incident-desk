@@ -25,6 +25,7 @@ from backend.contracts import (
     EvidenceGap,
     EvidenceKind,
     EvidenceRef,
+    FieldFinding,
     IdempotencyClass,
     ImpactAssessment,
     ImpactSummary,
@@ -45,6 +46,7 @@ from backend.contracts import (
     SliEvaluation,
     SliMethod,
     TimeWindow,
+    canonical_payload_digest,
 )
 
 
@@ -165,14 +167,16 @@ def test_injected_impact_and_plan_persist_canonical_pending_proposal(
         return EvidenceBundle(
             id="bundle-measured", run_id=run.id, window=run.original_window,
             evidence=(EvidenceRef(evidence_id, run.id, EvidenceKind.METRIC,
-                                  "payments-api", "fixture:MET-A1", "digest", "test",
+                                  "payments-api", "fixture:MET-A1", canonical_payload_digest({"id": evidence_id}), "test",
                                   DataQuality.MEASURED),),
             affected_routes=("/v1/payments/charge",),
         )
 
     def attribute(bundle, changes, precedents, context):
         return Attribution("attr-measured", AttributionDecision.CONFIRMED,
-                           CandidateSet((), "test", "measured"), (), "confirmed")
+                           CandidateSet((), "test", "measured"),
+                           (FieldFinding("payments-api", "config", "old", "new", "change-1",
+                                         (evidence_id,)),), "confirmed")
 
     def measure(routes, items, sli, context):
         assert routes == ("/v1/payments/charge",) and sli.id == "sli-measured"
@@ -232,14 +236,16 @@ def test_missing_impact_and_planner_are_explicit(persisted_run):
         return EvidenceBundle(
             id="bundle-measured", run_id=run.id, window=run.original_window,
             evidence=(EvidenceRef(f"evidence-{run.id}", run.id, EvidenceKind.METRIC,
-                                  "payments-api", "fixture:MET-A1", "digest", "test",
+                                  "payments-api", "fixture:MET-A1", canonical_payload_digest({"run": run.id}), "test",
                                   DataQuality.MEASURED),),
             affected_routes=("/v1/payments/charge",),
         )
 
     def attribute(bundle, changes, precedents, context):
         return Attribution("attr-measured", AttributionDecision.CONFIRMED,
-                           CandidateSet((), "test", "measured"), (), "confirmed")
+                           CandidateSet((), "test", "measured"),
+                           (FieldFinding("payments-api", "config", "old", "new", "change-1",
+                                         (f"evidence-{run.id}",)),), "confirmed")
 
     pipeline = PipelineOrchestrator(store, PipelineComponents(
         queries=queries(), mode="integrated", evaluate_sli=evaluate,

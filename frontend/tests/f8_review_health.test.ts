@@ -606,9 +606,9 @@ test("6) PlatformHealthController handles 4-probe partial failures via Promise.a
     const evalRow = rows.find((r) => r.key === "evaluation");
     assert.equal(livezRow?.status, "implemented");
     assert.equal(livezRow?.statusLabel, "Live");
-    assert.equal(reviewRow?.status, "pending_backend");
-    assert.equal(reviewRow?.statusLabel, "Pending Backend");
-    assert.equal(evalRow?.status, "pending_backend");
+    assert.equal(reviewRow?.status, "implemented");
+    assert.equal(reviewRow?.statusLabel, "Live");
+    assert.equal(evalRow?.status, "implemented");
     assert.equal(getApiCapabilityRows().length, rows.length);
 
     // Race safety: slow probe refresh discarded after setContext to MockDeskApiClient

@@ -51,7 +51,13 @@ export function AiTrail({ client, incidentId, version, onOpenTrajectory }: AiTra
       </ol>
       {steps.length > 0 ? (
         <p className="mt-3 text-[13px] text-muted-foreground">
-          {steps.length} step(s) recorded. Last stop reason: {steps[steps.length - 1].stop_reason ? humanize(steps[steps.length - 1].stop_reason as string) : "none"}.
+          {steps.length} step(s) recorded. Last stop reason:{" "}
+          {steps[steps.length - 1].stop_reason ? humanize(steps[steps.length - 1].stop_reason as string) : "none"}.
+          {(() => {
+            const ms = steps.reduce((acc, s) => (typeof s.duration_ms === "number" ? acc + s.duration_ms : acc), 0);
+            const hasMs = steps.some((s) => typeof s.duration_ms === "number");
+            return hasMs ? ` Total duration: ${Math.round(ms)} ms.` : "";
+          })()}
         </p>
       ) : null}
       <Button variant="outline" className="mt-3 h-11 w-full font-semibold" onClick={onOpenTrajectory}>

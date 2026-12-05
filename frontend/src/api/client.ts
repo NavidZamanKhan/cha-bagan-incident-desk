@@ -8,15 +8,21 @@ import type {
   ApprovalRequest,
   CalibrationSummary,
   ControlRequest,
+  CorrectionItem,
   DataSourceMode,
   ErrorBody,
   EventEnvelope,
   EvidenceRef,
+  IncidentAnalytics,
+  IncidentBrief,
   IncidentClosure,
+  IncidentRecommendationsResponse,
   IncidentView,
+  InvestigateRequest,
   InvestigateResponse,
   KillSwitchRequest,
   KillSwitchState,
+  LearningDecisionResponse,
   LivezResponse,
   Outcome,
   PageResponse,
@@ -24,10 +30,15 @@ import type {
   PostIncidentReview,
   ReadyzResponse,
   RequestOptions,
+  ReviewCorrection,
+  ReviewCorrectionRequest,
   RunResponse,
   ScenarioCatalogResponse,
   StartRunRequest,
   SuppressedObservation,
+  SyntheticCatalog,
+  SyntheticIncidentRequest,
+  SyntheticIncidentResponse,
   TrajectoryStep,
   TransitionRequest,
   Verification,
@@ -35,18 +46,26 @@ import type {
 import {
   ResponseValidationError,
   isCanonicalErrorBody,
+  validateCorrectionsPage,
+  validateReviewCorrection,
   validateEvidenceRef,
   validateHistoryPage,
+  validateIncidentAnalytics,
+  validateIncidentBrief,
   validateIncidentPage,
+  validateIncidentRecommendations,
   validateIncidentView,
   validateInvestigateResponse,
   validateKillSwitchState,
+  validateLearningDecision,
   validateLivez,
   validateOutcome,
   validatePlatformHealth,
   validateReadyz,
   validateRunResponse,
   validateScenarioCatalog,
+  validateSyntheticCatalog,
+  validateSyntheticIncidentResponse,
   validateTrajectoryPage,
   validateVerification,
 } from "./validators.ts";
@@ -87,9 +106,16 @@ export const API_ENDPOINT_CATALOG: Readonly<Record<string, EndpointMetadata>> = 
   attribution: { method: "POST", path: "/api/v1/incidents/{id}/attribution", status: "pending_backend", note: "OpenAPI contract route; pending backend wiring" },
   verification: { method: "POST", path: "/api/v1/incidents/{id}/verification", status: "implemented", note: "Dual-verdict verification check (cause_removed + symptom_resolved)" },
   closure: { method: "POST", path: "/api/v1/incidents/{id}/closure", status: "implemented", note: "Gated incident closure requiring passing verification & If-Match" },
-  review: { method: "GET", path: "/api/v1/incidents/{id}/review", status: "pending_backend", note: "OpenAPI contract route; pending backend PIR endpoint" },
-  corrections: { method: "POST", path: "/api/v1/incidents/{id}/corrections", status: "pending_backend", note: "Recording review corrections is unavailable" },
-  evaluation: { method: "GET", path: "/api/v1/evaluation", status: "pending_backend", note: "OpenAPI contract route; pending backend calibration endpoint" },
+  review: { method: "GET", path: "/api/v1/incidents/{id}/review", status: "implemented", note: "Post-incident review document" },
+  corrections: { method: "POST", path: "/api/v1/incidents/{id}/learning/corrections", status: "implemented", note: "Operator review corrections" },
+  getCorrections: { method: "GET", path: "/api/v1/incidents/{id}/corrections", status: "implemented", note: "List operator review corrections" },
+  learning: { method: "GET", path: "/api/v1/incidents/{id}/learning", status: "implemented", note: "Learning and review decision state" },
+  evaluation: { method: "GET", path: "/api/v1/evaluation", status: "implemented", note: "Calibration summary metrics" },
+  syntheticCatalog: { method: "GET", path: "/api/v1/synthetic/catalog", status: "implemented", note: "Synthetic generator catalog & bounds" },
+  generateSyntheticIncident: { method: "POST", path: "/api/v1/synthetic/incidents", status: "implemented", note: "Generate synthetic incident (202 Accepted)" },
+  getBrief: { method: "GET", path: "/api/v1/incidents/{id}/brief", status: "implemented", note: "Structured incident brief" },
+  getRecommendations: { method: "GET", path: "/api/v1/incidents/{id}/recommendations", status: "implemented", note: "Advisory recovery recommendations" },
+  getAnalytics: { method: "GET", path: "/api/v1/incidents/{id}/analytics", status: "implemented", note: "Incident SLI time-series and topology" },
 });
 
 export class ApiError extends Error {
@@ -205,7 +231,32 @@ export interface DeskApiClient {
   getSuppressedObservation?(runId: string, options?: RequestOptions): Promise<SuppressedObservation>;
   getHistory(entityId: string, options?: RequestOptions): Promise<PageResponse<EventEnvelope>>;
   getTrajectory(incidentId: string, options?: RequestOptions): Promise<PageResponse<TrajectoryStep>>;
-  investigateIncident(incidentId: string, options?: RequestOptions): Promise<InvestigateResponse>;
+  investigateIncident(
+    incidentId: string,
+    req?: InvestigateRequest,
+    options?: RequestOptions,
+  ): Promise<InvestigateResponse>;
+  getSyntheticCatalog(options?: RequestOptions): Promise<SyntheticCatalog>;
+  generateSyntheticIncident(
+    req: SyntheticIncidentRequest,
+    idempotencyKey?: string,
+    options?: RequestOptions,
+  ): Promise<SyntheticIncidentResponse>;
+  getIncidentBrief(incidentId: string, options?: RequestOptions): Promise<IncidentBrief>;
+  getIncidentRecommendations(
+    incidentId: string,
+    options?: RequestOptions,
+  ): Promise<IncidentRecommendationsResponse>;
+  getIncidentAnalytics(incidentId: string, options?: RequestOptions): Promise<IncidentAnalytics>;
+  getLearningDecision(incidentId: string, options?: RequestOptions): Promise<LearningDecisionResponse>;
+  getCorrections(incidentId: string, options?: RequestOptions): Promise<PageResponse<CorrectionItem>>;
+  submitCorrection(
+    incidentId: string,
+    req: ReviewCorrectionRequest,
+    ifMatch: number | undefined,
+    idempotencyKey: string,
+    options?: RequestOptions,
+  ): Promise<ReviewCorrection>;
   getEvidence(ref: string, options?: RequestOptions): Promise<EvidenceRef>;
   getKillSwitch(options?: RequestOptions): Promise<KillSwitchState>;
   setKillSwitch(
@@ -406,7 +457,8 @@ export class HttpDeskApiClient implements DeskApiClient {
       const isRouteMissing =
         response.status === 405 ||
         response.status === 501 ||
-        (response.status === 404 && meta?.status === "pending_backend") ||
+        (response.status === 404 &&
+          (meta?.status === "pending_backend" || errBody.detail.trim() === "Not Found")) ||
         (response.status === 503 && errBody.error === "SOURCE_UNAVAILABLE");
       throw new ApiError({
         status: response.status,
@@ -526,12 +578,120 @@ export class HttpDeskApiClient implements DeskApiClient {
     );
   }
 
-  investigateIncident(incidentId: string, options?: RequestOptions): Promise<InvestigateResponse> {
+  investigateIncident(
+    incidentId: string,
+    req?: InvestigateRequest,
+    options?: RequestOptions,
+  ): Promise<InvestigateResponse> {
+    const body = req && (req.question?.trim() || (req.focus && req.focus !== "all"))
+      ? {
+          ...(req.question?.trim() ? { question: req.question.trim() } : {}),
+          focus: req.focus ?? "all",
+        }
+      : undefined;
     return this.request(
       "POST",
       `/api/v1/incidents/${encodeURIComponent(incidentId)}/investigate`,
       validateInvestigateResponse,
-      { endpointKey: "investigate", options },
+      {
+        body,
+        endpointKey: "investigate",
+        options: { ...options, timeoutMs: options?.timeoutMs ?? 60_000 },
+      },
+    );
+  }
+
+  getSyntheticCatalog(options?: RequestOptions): Promise<SyntheticCatalog> {
+    return this.request("GET", "/api/v1/synthetic/catalog", validateSyntheticCatalog, {
+      endpointKey: "syntheticCatalog",
+      options,
+    });
+  }
+
+  generateSyntheticIncident(
+    req: SyntheticIncidentRequest,
+    idempotencyKey?: string,
+    options?: RequestOptions,
+  ): Promise<SyntheticIncidentResponse> {
+    return this.request(
+      "POST",
+      "/api/v1/synthetic/incidents",
+      validateSyntheticIncidentResponse,
+      {
+        body: req,
+        idempotencyKey,
+        endpointKey: "generateSyntheticIncident",
+        options: { ...options, timeoutMs: options?.timeoutMs ?? 30_000 },
+      },
+    );
+  }
+
+  getIncidentBrief(incidentId: string, options?: RequestOptions): Promise<IncidentBrief> {
+    return this.request(
+      "GET",
+      `/api/v1/incidents/${encodeURIComponent(incidentId)}/brief`,
+      validateIncidentBrief,
+      { endpointKey: "getBrief", options },
+    );
+  }
+
+  getIncidentRecommendations(
+    incidentId: string,
+    options?: RequestOptions,
+  ): Promise<IncidentRecommendationsResponse> {
+    return this.request(
+      "GET",
+      `/api/v1/incidents/${encodeURIComponent(incidentId)}/recommendations`,
+      validateIncidentRecommendations,
+      { endpointKey: "getRecommendations", options },
+    );
+  }
+
+  getIncidentAnalytics(incidentId: string, options?: RequestOptions): Promise<IncidentAnalytics> {
+    return this.request(
+      "GET",
+      `/api/v1/incidents/${encodeURIComponent(incidentId)}/analytics`,
+      validateIncidentAnalytics,
+      { endpointKey: "getAnalytics", options },
+    );
+  }
+
+  getLearningDecision(incidentId: string, options?: RequestOptions): Promise<LearningDecisionResponse> {
+    return this.request(
+      "GET",
+      `/api/v1/incidents/${encodeURIComponent(incidentId)}/learning`,
+      validateLearningDecision,
+      { endpointKey: "learning", options },
+    );
+  }
+
+  getCorrections(incidentId: string, options?: RequestOptions): Promise<PageResponse<CorrectionItem>> {
+    return this.request(
+      "GET",
+      `/api/v1/incidents/${encodeURIComponent(incidentId)}/corrections`,
+      validateCorrectionsPage,
+      { endpointKey: "getCorrections", options },
+    );
+  }
+
+  submitCorrection(
+    incidentId: string,
+    req: ReviewCorrectionRequest,
+    ifMatch: number | undefined,
+    idempotencyKey: string,
+    options?: RequestOptions,
+  ): Promise<ReviewCorrection> {
+    return this.request(
+      "POST",
+      `/api/v1/incidents/${encodeURIComponent(incidentId)}/learning/corrections`,
+      validateReviewCorrection,
+      {
+        body: req,
+        ifMatch,
+        idempotencyKey: requireIdempotencyKey(idempotencyKey, "submitCorrection"),
+        endpointKey: "corrections",
+        options,
+      },
     );
   }
 

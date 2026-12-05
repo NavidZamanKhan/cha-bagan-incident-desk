@@ -487,6 +487,8 @@ class PipelineOrchestrator:
                     details={"plan_id": plan.plan_id, "plan_version": plan.version,
                              "plan": asdict(plan), "actions": actions,
                              "action_digest": canonical_payload_digest(actions),
+                             "snapshot_target": safety_snapshot.target,
+                             "target_revision": safety_snapshot.target_revision,
                              "attribution_id": attribution.id,
                              "provisional_proposal": True, "human_approved": False,
                              "external_execution": False},

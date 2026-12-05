@@ -16,14 +16,20 @@ import type {
   ApprovalRequest,
   CalibrationSummary,
   ControlRequest,
+  CorrectionItem,
   DataSourceMode,
   EventEnvelope,
   EvidenceRef,
+  IncidentAnalytics,
+  IncidentBrief,
   IncidentClosure,
+  IncidentRecommendationsResponse,
   IncidentView,
+  InvestigateRequest,
   InvestigateResponse,
   KillSwitchRequest,
   KillSwitchState,
+  LearningDecisionResponse,
   LivezResponse,
   Outcome,
   PageResponse,
@@ -31,10 +37,15 @@ import type {
   PostIncidentReview,
   ReadyzResponse,
   RequestOptions,
+  ReviewCorrection,
+  ReviewCorrectionRequest,
   RunResponse,
   ScenarioCatalogResponse,
   StartRunRequest,
   SuppressedObservation,
+  SyntheticCatalog,
+  SyntheticIncidentRequest,
+  SyntheticIncidentResponse,
   TrajectoryStep,
   TransitionRequest,
   Verification,
@@ -452,6 +463,7 @@ export class MockDeskApiClient implements DeskApiClient {
 
   async investigateIncident(
     incidentId: string,
+    req?: InvestigateRequest,
     options?: RequestOptions,
   ): Promise<InvestigateResponse> {
     checkAborted(options);
@@ -482,7 +494,143 @@ export class MockDeskApiClient implements DeskApiClient {
         persisted: true,
       })),
       real_remediation_enabled: false,
+      reasoning_adapter: "deterministic_mock",
+      reasoning_model: null,
+      fallback_used: true,
+      provider_failures: [],
+      causal_explanation: inc.attribution?.reason ?? null,
+      recommended_actions: [],
+      question: req?.question ?? null,
+      focus: req?.focus ?? "all",
     };
+  }
+
+  async getSyntheticCatalog(options?: RequestOptions): Promise<SyntheticCatalog> {
+    checkAborted(options);
+    return {
+      provenance: "synthetic_generated",
+      supported_services: [
+        { id: "payments-api", edge_service: "checkout-edge", mechanisms: ["latency_spike", "error_burst"] },
+      ],
+      mechanisms: [
+        { id: "latency_spike", label: "Latency Spike", description: "Mock latency spike" },
+        { id: "error_burst", label: "Error Burst", description: "Mock error burst" },
+      ],
+      limits: {
+        request_volume: { min: 100, max: 10000, default: 1200 },
+        failure_rate: { min: 0.01, max: 1, default: 0.18 },
+        duration_s: { min: 60, max: 3600, default: 300 },
+      },
+    };
+  }
+
+  async generateSyntheticIncident(
+    _req: SyntheticIncidentRequest,
+    _idempotencyKey?: string,
+    options?: RequestOptions,
+  ): Promise<SyntheticIncidentResponse> {
+    checkAborted(options);
+    throw new ApiError({ status: 501, code: "ENDPOINT_UNAVAILABLE",
+      message: "Synthetic generation requires Live API.", detail: "Mock fixtures are pre-recorded." });
+  }
+
+  async getIncidentBrief(incidentId: string, options?: RequestOptions): Promise<IncidentBrief> {
+    checkAborted(options);
+    const inc = this.incidents.get(incidentId);
+    if (!inc) {
+      throw new ApiError({ status: 404, code: "UNKNOWN_ENTITY", message: "Incident not found.", detail: incidentId });
+    }
+    return {
+      incident_id: inc.incident_id,
+      run_id: inc.run_id,
+      provenance: inc.provenance ?? "fixture_replay",
+      generated_by: "mock_brief",
+      as_of: inc.as_of,
+      version: inc.version,
+      problem: inc.severity_reason,
+      impact: inc.impact?.observed ?? "Unknown",
+      cause: inc.attribution?.reason ?? "Attribution pending.",
+      uncertainty: clone(inc.gaps),
+      next_action: inc.plans[0]?.actions[0]?.operation ?? "Inspect evidence",
+      evidence_refs: clone(inc.sli_refs),
+    };
+  }
+
+  async getIncidentRecommendations(
+    incidentId: string,
+    options?: RequestOptions,
+  ): Promise<IncidentRecommendationsResponse> {
+    checkAborted(options);
+    const inc = this.incidents.get(incidentId);
+    if (!inc) {
+      throw new ApiError({ status: 404, code: "UNKNOWN_ENTITY", message: "Incident not found.", detail: incidentId });
+    }
+    return {
+      incident_id: inc.incident_id,
+      run_id: inc.run_id,
+      provenance: inc.provenance ?? "fixture_replay",
+      real_remediation_enabled: false,
+      kill_switch_active: this.killState.kill_enabled,
+      autonomy_level: this.killState.kill_enabled ? "L0" : "L1",
+      recommendations: (inc.plans[0]?.actions ?? []).map((a) => ({
+        advisory_status: "advisory_only",
+        execution_authorized: false,
+        real_remediation_enabled: false,
+        execution_blockers: ["mock_mode"],
+        required_roles: ["sre_on_call"],
+        operator_guidance: "Advisory only in mock mode.",
+        action: { ...a },
+      })),
+    };
+  }
+
+  async getIncidentAnalytics(incidentId: string, options?: RequestOptions): Promise<IncidentAnalytics> {
+    checkAborted(options);
+    const inc = this.incidents.get(incidentId);
+    if (!inc) {
+      throw new ApiError({ status: 404, code: "UNKNOWN_ENTITY", message: "Incident not found.", detail: incidentId });
+    }
+    return {
+      incident_id: inc.incident_id,
+      run_id: inc.run_id,
+      provenance: inc.provenance ?? "fixture_replay",
+      sli_summary: {},
+      impact_summary: {},
+      time_series: [],
+      topology: { nodes: [], edges: [] },
+      gaps: clone(inc.gaps),
+    };
+  }
+
+  async getLearningDecision(incidentId: string, options?: RequestOptions): Promise<LearningDecisionResponse> {
+    checkAborted(options);
+    const inc = this.incidents.get(incidentId);
+    if (!inc) {
+      throw new ApiError({ status: 404, code: "UNKNOWN_ENTITY", message: "Incident not found.", detail: incidentId });
+    }
+    return {
+      incident_id: inc.incident_id,
+      run_id: inc.run_id,
+      incident_version: inc.version,
+      learning_review: null,
+    };
+  }
+
+  async getCorrections(_incidentId: string, options?: RequestOptions): Promise<PageResponse<CorrectionItem>> {
+    checkAborted(options);
+    return { items: [], next_cursor: null };
+  }
+
+  async submitCorrection(
+    _incidentId: string,
+    _req: ReviewCorrectionRequest,
+    _ifMatch: number | undefined,
+    _idempotencyKey: string,
+    options?: RequestOptions,
+  ): Promise<ReviewCorrection> {
+    checkAborted(options);
+    throw new ApiError({ status: 501, code: "ENDPOINT_UNAVAILABLE",
+      message: "Mock corrections are unavailable.", detail: "Use a live learning review to record a correction." });
   }
 
   async getEvidence(ref: string, options?: RequestOptions): Promise<EvidenceRef> {

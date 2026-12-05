@@ -2,13 +2,14 @@
 
 Implements `correlate(anomaly, queries, context) -> EvidenceBundle` conforming
 to `backend.contracts.pipeline.CorrelateFn` using only pure Python stdlib,
-`backend.contracts`, and `backend.intelligence.evidence.target_normalizer`.
+`backend.contracts`, `backend.intelligence.evidence.target_normalizer`, and
+`backend.intelligence.evidence.dependency_graph`.
 """
 
 from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from typing import Any
 
@@ -44,11 +45,38 @@ from backend.contracts.validation import (
     canonical_payload_digest,
     is_causal_change_candidate,
 )
+from backend.intelligence.evidence.dependency_graph import build_dependency_graph
 from backend.intelligence.evidence.target_normalizer import (
     build_change_window,
     normalize_target,
     normalize_timestamp,
 )
+
+
+def _gap_query_ref_key(qref: QueryRef | None) -> tuple[str, str, str, str]:
+    """Return a canonical, deterministic identity key for an EvidenceGap.query_ref."""
+    if qref is None:
+        return ("", "", "", "")
+    return (
+        qref.backend,
+        qref.template,
+        qref.selector or "",
+        canonical_payload_digest(
+            {
+                "parameters": dict(qref.parameters),
+                "original_window": (
+                    qref.original_window.start,
+                    qref.original_window.end,
+                ),
+                "mapped_window": (
+                    (qref.mapped_window.start, qref.mapped_window.end)
+                    if qref.mapped_window is not None
+                    else None
+                ),
+                "result_fingerprint": qref.result_fingerprint,
+            }
+        ),
+    )
 
 DEFAULT_CORRECTED_METRIC_NAMES: tuple[str, ...] = (
     "argocd_app_info",
@@ -499,15 +527,10 @@ def _collect_metrics_for_scope(
             partial_cov = series.coverage is not None and series.coverage < 1.0
             has_null_pt = any(p.value is None for p in series.points)
             empty_pts = len(series.points) == 0
+            degraded = partial_cov or has_null_pt or empty_pts or has_invalid_ts
             quality = (
                 DataQuality.PARTIAL
-                if (
-                    series_set.quality is DataQuality.PARTIAL
-                    or partial_cov
-                    or has_null_pt
-                    or empty_pts
-                    or has_invalid_ts
-                )
+                if series_set.quality is DataQuality.MEASURED and degraded
                 else series_set.quality
             )
 
@@ -1468,7 +1491,7 @@ def _build_joins(
                 and tid not in scope_rejected_trace_ids
                 and tid not in window_excluded_trace_ids
             )
-            if confirmed_empty and not (trace_search_incomplete and tid not in attempted_trace_ids):
+            if confirmed_empty:
                 gaps.append(
                     EvidenceGap(
                         code="TRACE_NOT_FOUND",
@@ -1584,8 +1607,12 @@ def _detect_contradictions(
 ) -> list[Contradiction]:
     contradictions: list[Contradiction] = []
 
-    # 1. Conflicting non-null values for identical (metric_name, clean_labels, window)
-    by_metric_key: dict[tuple[str, tuple[tuple[str, str], ...], str, str], list[_CollectedMetric]] = {}
+    # 1. Conflicting non-null values for identical (metric_name, clean_labels, window, source_grain_s)
+    #    at the exact same normalized UTC timestamp.
+    by_metric_key: dict[
+        tuple[str, tuple[tuple[str, str], ...], str, str, int | None],
+        list[_CollectedMetric],
+    ] = {}
     for m in metrics:
         win = m.ev_ref.window
         key = (
@@ -1593,17 +1620,44 @@ def _detect_contradictions(
             tuple(sorted(m.clean_labels.items())),
             win.start if win else "",
             win.end if win else "",
+            m.series.source_grain_s,
         )
         by_metric_key.setdefault(key, []).append(m)
 
-    for (m_name, _, _, _), group in sorted(by_metric_key.items()):
-        vals = {
-            tuple((p.timestamp, p.value) for p in m.series.points)
-            for m in group
-            if any(p.value is not None for p in m.series.points)
-        }
-        if len(vals) > 1:
-            refs = tuple(sorted(m.ev_ref.id for m in group))
+    for (m_name, _, _, _, _), group in sorted(
+        by_metric_key.items(),
+        key=lambda item: (
+            item[0][0],
+            item[0][1],
+            item[0][2],
+            item[0][3],
+            -1 if item[0][4] is None else item[0][4],
+        ),
+    ):
+        points_by_ts: dict[str, dict[float, set[str]]] = {}
+        for m in group:
+            for p in m.series.points:
+                if p.value is None:
+                    continue
+                norm = normalize_timestamp(p.timestamp)
+                ts_key = (
+                    norm.normalized_utc
+                    if norm.is_valid and norm.normalized_utc is not None
+                    else p.timestamp
+                )
+                points_by_ts.setdefault(ts_key, {}).setdefault(float(p.value), set()).add(
+                    m.ev_ref.id
+                )
+
+        conflicting_refs: set[str] = set()
+        for val_map in points_by_ts.values():
+            if len(val_map) > 1:
+                ts_refs = {ref_id for ref_ids in val_map.values() for ref_id in ref_ids}
+                if len(ts_refs) > 1:
+                    conflicting_refs.update(ts_refs)
+
+        if conflicting_refs:
+            refs = tuple(sorted(conflicting_refs))
             cid = f"con-{run_id}-{_short_digest({'type': 'metric', 'refs': list(refs)})[:12]}"
             contradictions.append(
                 Contradiction(
@@ -1993,6 +2047,18 @@ def correlate(
         effective_scope, anomaly, queries, context, change_lookback_s, gaps
     )
 
+    # Prune search-derived TRACE_NOT_FOUND gaps before _build_joins so confirmed-empty
+    # exemplar TRACE_NOT_FOUND gaps (which carry parent metric related_refs) are preserved.
+    if trace_search_incomplete:
+        gaps = [
+            g
+            for g in gaps
+            if not (
+                g.code == "TRACE_NOT_FOUND"
+                and (g.query_ref is None or g.query_ref.selector not in all_empty_traces)
+            )
+        ]
+
     # Joins & Contradictions
     joins = _build_joins(
         collected_metrics,
@@ -2019,15 +2085,6 @@ def correlate(
         collected_changes,
     )
 
-    if trace_search_incomplete:
-        gaps = [
-            g
-            for g in gaps
-            if not (
-                g.code == "TRACE_NOT_FOUND"
-                and (g.query_ref is None or g.query_ref.selector not in all_empty_traces)
-            )
-        ]
     all_evidence: list[EvidenceRef] = [
         *(m.ev_ref for m in collected_metrics),
         *(l.ev_ref for l in collected_logs),
@@ -2041,17 +2098,26 @@ def correlate(
     joins.sort(key=lambda j: (j.method.value, j.left_id, j.right_id, j.matched_fields))
 
     dedup_gaps: list[EvidenceGap] = []
-    seen_gap_keys: set[tuple[str, str, str, tuple[str, ...]]] = set()
+    seen_gap_keys: set[tuple[str, str, str, tuple[str, ...], tuple[str, str, str, str]]] = set()
     for g in gaps:
-        g_key = (g.code, g.source, g.detail, g.related_refs)
+        q_key = _gap_query_ref_key(g.query_ref)
+        g_key = (g.code, g.source, g.detail, g.related_refs, q_key)
         if g_key not in seen_gap_keys:
             seen_gap_keys.add(g_key)
             dedup_gaps.append(g)
-    dedup_gaps.sort(key=lambda g: (g.source, g.code, g.detail, g.related_refs))
+    dedup_gaps.sort(
+        key=lambda g: (
+            g.source,
+            g.code,
+            g.detail,
+            g.related_refs,
+            _gap_query_ref_key(g.query_ref),
+        )
+    )
 
     contradictions.sort(key=lambda c: (c.id, c.claim))
 
-    return EvidenceBundle(
+    base_bundle = EvidenceBundle(
         id=bundle_id,
         run_id=context.run_id,
         window=anomaly.window,
@@ -2062,3 +2128,12 @@ def correlate(
         graph=DependencyGraph(),
         affected_routes=_extract_affected_routes(anomaly, collected_spans),
     )
+    graph = build_dependency_graph(
+        base_bundle,
+        spans=tuple((s.ev_ref.id, s.span) for s in collected_spans),
+        metrics=tuple((m.ev_ref.id, m.series) for m in collected_metrics),
+        logs=tuple((l.ev_ref.id, l.record) for l in collected_logs),
+        changes=tuple((c.ev_ref.id, c.record) for c in collected_changes),
+        expected_scope=effective_scope,
+    )
+    return replace(base_bundle, graph=graph)
