@@ -11,6 +11,7 @@ import "./styles/f6_autonomy.css";
 import "./styles/f7_recovery.css";
 import "./styles/f8_review_health.css";
 import "./styles/f9_command_center.css";
+import "./styles/legacy-panel.css";
 import App from "./App.tsx";
 
 createRoot(document.getElementById("root")!).render(
