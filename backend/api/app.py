@@ -131,6 +131,7 @@ from backend.intelligence.agent.recommendations import (
     format_recommendation_item,
 )
 from backend.intelligence.evidence.correlator import correlate
+from backend.intelligence.evidence.attribution import attribute
 
 _ROOT = Path(__file__).resolve().parents[2] / "fixtures" / "corrected"
 _INDEX = _ROOT / "index.json"
@@ -548,6 +549,7 @@ def create_app(
             normalize_requests=signals_sli[0],
             evaluate_sli=signals_sli[1],
             correlate=correlate,
+            attribute=attribute,
             measure_impact=measure_impact,
             plan_recovery=plan_recovery,
         )
@@ -645,7 +647,9 @@ def create_app(
             ev_tuple: tuple[EventEnvelope, ...],
         ):
             revs = telemetry_dict.get("config_revisions") or ()
-            rev = revs[0] if revs and isinstance(revs[0], dict) else None
+            dated_revs = [item for item in revs if isinstance(item, dict)
+                          and item.get("object_name") and item.get("committed_at")]
+            rev = max(dated_revs, key=lambda item: item["committed_at"], default=None)
             if rev is None or not ev_tuple:
                 return None
             cmd = CommandRequest(
@@ -653,7 +657,9 @@ def create_app(
                 incident_id=inc_id,
                 run_id=run_obj.id,
                 payload={
-                    "target": rev.get("object_name") or rev.get("target"),
+                    "target": (f"{rev['object_kind']}/{rev['object_name']}"
+                               if rev.get("object_kind") and rev.get("object_name")
+                               else rev.get("object_name") or rev.get("target")),
                     "target_revision": rev.get("commit_sha") or rev.get("revision"),
                     "evidence_refs": list(ev_tuple[0].evidence_refs[:1]),
                 },
@@ -737,7 +743,9 @@ def create_app(
         run_snapshot: SafetySnapshot | None = None
         if components.plan_recovery is not None:
             revs = fixture.get("config_revisions") or ()
-            rev = revs[0] if revs and isinstance(revs[0], dict) else None
+            dated_revs = [item for item in revs if isinstance(item, dict)
+                          and item.get("object_name") and item.get("committed_at")]
+            rev = max(dated_revs, key=lambda item: item["committed_at"], default=None)
             ev_tuple = store.read(incident_id)
             if rev is not None and ev_tuple:
                 cmd = CommandRequest(
@@ -745,7 +753,9 @@ def create_app(
                     incident_id=incident_id,
                     run_id=persisted.id,
                     payload={
-                        "target": rev.get("object_name") or rev.get("target"),
+                    "target": (f"{rev['object_kind']}/{rev['object_name']}"
+                               if rev.get("object_kind") and rev.get("object_name")
+                               else rev.get("object_name") or rev.get("target")),
                         "target_revision": rev.get("commit_sha") or rev.get("revision"),
                         "evidence_refs": list(ev_tuple[0].evidence_refs[:1]),
                     },
@@ -797,7 +807,16 @@ def create_app(
         view = store.load_projection(incident_id)
         if view is None:
             raise HTTPException(404, "Incident not found")
-        return jsonable_encoder(visible_view(view, request))
+        visible = visible_view(view, request)
+        graph = None
+        try:
+            require_scope(trusted_actor(request), view.scope)
+            graph = next((event.payload["dependency_graph"] for event in reversed(store.read(incident_id))
+                          if event.event_type is EventType.EVIDENCE_LINKED
+                          and isinstance(event.payload.get("dependency_graph"), dict)), None)
+        except HTTPException:
+            pass
+        return {**jsonable_encoder(visible), "dependency_graph": graph}
 
     @app.get("/api/v1/history/{entity_id}")
     def history(entity_id: str, request: Request, store: Store):
@@ -1099,12 +1118,12 @@ def create_app(
             raise HTTPException(403, "Actor is not authorized for this incident scope")
 
     def visible_view(view, request: Request):
-        if view is None or view.attribution is None or view.attribution.correction_ref is None:
+        if view is None or (view.attribution is None and not view.plans):
             return view
         try:
             require_scope(trusted_actor(request), view.scope)
         except HTTPException:
-            return replace(view, attribution=None)
+            return replace(view, attribution=None, plans=())
         return view
 
     @app.post(

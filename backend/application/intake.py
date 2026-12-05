@@ -6,11 +6,14 @@ from datetime import UTC, datetime
 from typing import Any
 from uuid import uuid4
 
+from pydantic import TypeAdapter, ValidationError
+
 from backend.adapters.telemetry.runtime import current_correlation_id, current_trace_id
 from backend.application.corrections import attribution_from_correction, correction_from_event
 from backend.contracts import (
     Actor,
     ActorRole,
+    Attribution,
     AuditStore,
     BudgetBasis,
     ClockMode,
@@ -24,6 +27,7 @@ from backend.contracts import (
     IncidentView,
     LifecycleState,
     ProcessingStatus,
+    RecoveryPlan,
     Run,
     RunReading,
     RunStatus,
@@ -34,6 +38,9 @@ from backend.contracts import (
     VerificationDisposition,
     canonical_payload_digest,
 )
+
+_ATTRIBUTION = TypeAdapter(Attribution)
+_RECOVERY_PLAN = TypeAdapter(RecoveryPlan)
 
 
 def infer_edge_service(fixture: dict[str, Any]) -> str | None:
@@ -78,7 +85,22 @@ def project_incident(events: tuple[EventEnvelope, ...]) -> IncidentView:
     impact = None
     severity_reason = None
     attribution = None
+    plans: tuple[RecoveryPlan, ...] = ()
     for event in events[1:]:
+        if (event.event_type in (EventType.CAUSE_ATTRIBUTED, EventType.CAUSE_DECLINED)
+                and not event.payload.get("simulated")
+                and isinstance(event.payload.get("attribution"), dict)):
+            try:
+                attribution = _ATTRIBUTION.validate_python(event.payload["attribution"])
+            except ValidationError:
+                pass
+        if (event.event_type is EventType.PLAN_PROPOSED
+                and not event.payload.get("simulated")
+                and isinstance(event.payload.get("plan"), dict)):
+            try:
+                plans = (*plans, _RECOVERY_PLAN.validate_python(event.payload["plan"]))
+            except ValidationError:
+                pass
         if event.event_type is EventType.SEVERITY_CHANGED and not event.payload.get("simulated"):
             severity = Severity(event.payload["severity"])
             severity_reason = str(event.payload["severity_reason"])
@@ -166,11 +188,12 @@ def project_incident(events: tuple[EventEnvelope, ...]) -> IncidentView:
                 except (TypeError, ValueError):
                     # Preserve legacy decision events without asserting a validated attribution.
                     pass
-    gaps = (
-        ("INVESTIGATION_ENGINE_PENDING",)
-        if sli_integrated
-        else ("SIGNAL_ENGINE_PENDING", "INVESTIGATION_ENGINE_PENDING")
-    )
+    gaps = tuple(dict.fromkeys((
+        *(("INVESTIGATION_ENGINE_PENDING",) if sli_integrated and attribution is None else
+          ("SIGNAL_ENGINE_PENDING", "INVESTIGATION_ENGINE_PENDING") if not sli_integrated else ()),
+        *(gap for event in events for gap in event.payload.get("gaps", ())
+          if isinstance(gap, str)),
+    )))
     degraded = () if sli_integrated else ("contract-doubles",)
     sev_reason = (
         "SLI evaluated; causal attribution and impact classification pending"
@@ -196,6 +219,7 @@ def project_incident(events: tuple[EventEnvelope, ...]) -> IncidentView:
         impact=impact,
         sli_refs=sli_refs,
         attribution=attribution,
+        plans=plans,
         verification=verification,
         budget=budget,
         gaps=gaps,

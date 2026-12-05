@@ -196,9 +196,10 @@ def test_scenario_a_end_to_end_kill_l0_readonly_then_l2_proposals_and_human_appr
 
 
 def test_real_merged_agent_loop_and_signals_real_pipeline_on_scenario_a(monkeypatch):
-    """End-to-end validation with ZERO mocks: real merged AgentLoop + RulesReasoningAdapter + signals_real."""
+    """Real AgentLoop and signals with an explicitly unavailable attributor."""
     _install_schema()
     monkeypatch.setenv("CHA_BAGAN_PIPELINE_PROFILE", "signals_real")
+    monkeypatch.setitem(create_app.__globals__, "attribute", None)
     lead = Actor("sre-lead-real", ActorRole.SRE_LEAD)
     authed_app = create_app(
         actor_provider=lambda _req: lead,

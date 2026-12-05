@@ -1,8 +1,7 @@
 """Final lifecycle acceptance gate against the authenticated PostgreSQL app.
 
-Generated G1 intake and canonical planning are present. The positive path
-remains blocked by unavailable approved attribution and independent simulated
-post-fix verification. Fixture replay never substitutes for generated intake.
+Generated G1 intake, actual attribution and canonical planning are exercised.
+Safety admission and independent simulated post-fix verification remain explicit blockers.
 """
 
 from __future__ import annotations
@@ -86,7 +85,7 @@ def _cleanup(incident_id: str, intake_key: str) -> None:
                     (f"{intake_key}%",))
 
 
-def test_generated_lifecycle_acceptance_is_explicitly_blocked_until_merged(monkeypatch, tmp_path):
+def test_generated_lifecycle_acceptance_is_explicitly_blocked_at_safety(monkeypatch, tmp_path):
     """A green fixture or injected-stage test is not a G1-to-PIR acceptance pass.
 
     Required continuation after approved merges: G1 authenticated generation;
@@ -106,6 +105,8 @@ def test_generated_lifecycle_acceptance_is_explicitly_blocked_until_merged(monke
         pytest.skip("BLOCKED: approved authenticated G1 generation route is absent")
     key = f"lifecycle-g1-{uuid4()}"
     incident_id = None
+    ledger = PostgresAuthorization()
+    original_kill = ledger.get_kill_state()["kill_enabled"]
     try:
         response = client.post("/api/v1/synthetic/incidents", json={
             "target_service": "ledger-service",
@@ -129,7 +130,8 @@ def test_generated_lifecycle_acceptance_is_explicitly_blocked_until_merged(monke
         run = run_from_event(stored_events[0])
         telemetry = client.app.state.synthetic_registry.get(run.id)
         assert telemetry is not None and telemetry.source_hash == run.source_hash
-        rev = telemetry.telemetry["config_revisions"][0]
+        rev = max(telemetry.telemetry["config_revisions"],
+                  key=lambda item: item["committed_at"])
         snapshot = build_safety_snapshot(
             CommandRequest("open_revert_pr", incident_id, run.id, payload={
                 "target": rev["object_name"], "target_revision": rev["commit_sha"],
@@ -140,11 +142,94 @@ def test_generated_lifecycle_acceptance_is_explicitly_blocked_until_merged(monke
         )
         assert snapshot is not None, "BLOCKED: G1 cannot assemble authoritative safety snapshot"
         reason = generated["pipeline"]["termination_reason"]
-        if reason == "ATTRIBUTOR_UNAVAILABLE":
-            pytest.skip("BLOCKED: G1 persisted measured impact; real attributor unavailable")
         assert reason is None, f"BLOCKED: generated recovery stopped at {reason}"
-        pytest.fail("BLOCKED: plan approval, simulated receipt, verification and PIR not yet joined")
+        view = client.get(f"/api/v1/incidents/{incident_id}", headers=headers).json()
+        assert view["dependency_graph"]["nodes"]
+        assert view["attribution"]["decision"] == "proposed"
+        assert view["attribution"]["ranked_candidates"]["candidates"]
+        assert view["attribution"]["reason"]
+        assert view["impact"]["users_failed_requests"] > 0
+        assert view["plans"] and view["plans"][0]["approval_state"] == "pending"
+        assert any(event["event_type"] == "plan_proposed" for event in events)
+        changes = [record for event in events
+                   for record in event["payload"].get("change_records", ())]
+        assert changes and all(record["run_id"] == run.id for record in changes)
+        assert all(record["source_ref"] and record["target"] and record["revision"]
+                   and record["author"] and record["committed_at"] for record in changes)
+        assert TestClient(create_app()).get(
+            f"/api/v1/incidents/{incident_id}", headers=headers,
+        ).json()["attribution"] == view["attribution"]
+        hidden = client.get(f"/api/v1/incidents/{incident_id}").json()
+        assert hidden["attribution"] is None and hidden["dependency_graph"] is None
+        assert hidden["plans"] == []
+        assert not any(event["event_type"] == "action_executed" for event in events)
+
+        proposal = next(event for event in events if event["event_type"] == "plan_proposed")
+        action = next(item for item in proposal["payload"]["actions"]
+                      if item["operation"] == "open_revert_pr")
+        version = client.get(f"/api/v1/incidents/{incident_id}", headers=headers).json()["version"]
+        control = client.post(f"/api/v1/incidents/{incident_id}/control",
+                              json={"level": "L2"},
+                              headers={**headers, "If-Match": str(version),
+                                       "Idempotency-Key": f"{key}-control"})
+        assert control.status_code == 200, control.text
+        version = client.get(f"/api/v1/incidents/{incident_id}", headers=headers).json()["version"]
+        approved = client.post(f"/api/v1/incidents/{incident_id}/approvals",
+                               json={"decision": "approve",
+                                     "action_digest": proposal["payload"]["action_digest"],
+                                     "plan_version": proposal["payload"]["plan_version"],
+                                     "rationale": "Approve exact simulated recovery action"},
+                               headers={**headers, "If-Match": str(version),
+                                        "Idempotency-Key": f"{key}-approve"})
+        assert approved.status_code == 200, approved.text
+        if ledger.get_kill_state()["kill_enabled"]:
+            state = ledger.get_kill_state()
+            assert ledger.kill(lead, False, state["version"], f"{key}-kill-clear").error is None
+        version = client.get(f"/api/v1/incidents/{incident_id}", headers=headers).json()["version"]
+        reserved = client.post(f"/api/v1/incidents/{incident_id}/actions", json={
+            "plan_id": proposal["payload"]["plan_id"],
+            "plan_version": proposal["payload"]["plan_version"],
+            "action_id": action["id"], "target": action["target"],
+            "operation": action["operation"], "args": action["args"],
+            "target_revision": proposal["payload"]["target_revision"],
+            "policy_version": proposal["payload"]["plan"]["policy_version"],
+            "evidence_refs": action["evidence_refs"],
+        }, headers={**headers, "If-Match": str(version),
+                    "Idempotency-Key": f"{key}-action"})
+        assert reserved.status_code == 409, reserved.text
+        refusal = client.get(f"/api/v1/history/{incident_id}", headers=headers).json()["items"][-1]
+        assert refusal["event_type"] == "action_refused"
+        assert refusal["payload"]["reason"] == "SAFETY_HOLD"
+        guard_codes = [item["reason_code"] for item in
+                       refusal["payload"]["guard_trace"]["guards"]]
+        assert "CONTROLLER_STATE_UNKNOWN" in guard_codes, guard_codes
+        retry = client.post(f"/api/v1/incidents/{incident_id}/actions", json={
+            "plan_id": proposal["payload"]["plan_id"],
+            "plan_version": proposal["payload"]["plan_version"],
+            "action_id": action["id"], "target": action["target"],
+            "operation": action["operation"], "args": action["args"],
+            "target_revision": proposal["payload"]["target_revision"],
+            "policy_version": proposal["payload"]["plan"]["policy_version"],
+            "evidence_refs": action["evidence_refs"],
+        }, headers={**headers, "If-Match": str(version),
+                    "Idempotency-Key": f"{key}-action"})
+        assert retry.status_code == 409 and retry.json()["error"] == "SAFETY_HOLD"
+        with _connect() as conn, conn.cursor() as cur:
+            cur.execute("SELECT count(*) FROM platform_audit.outbox WHERE event_id IN "
+                        "(SELECT event_id FROM platform_audit.events WHERE stream_id = %s)",
+                        (incident_id,))
+            assert cur.fetchone()[0] == 0
+        unavailable = client.post(f"/api/v1/incidents/{incident_id}/verification",
+                                  json={"action_ref": "absent-effect", "target": action["target"]},
+                                  headers={**headers, "Idempotency-Key": f"{key}-verify"})
+        assert unavailable.status_code == 200, unavailable.text
+        assert unavailable.json()["disposition"] == "unknown"
+        assert unavailable.json()["cause_removed"] is None
+        assert unavailable.json()["symptom_resolved"] is None
     finally:
+        if ledger.get_kill_state()["kill_enabled"] != original_kill:
+            state = ledger.get_kill_state()
+            ledger.kill(lead, original_kill, state["version"], f"{key}-kill-restore")
         if incident_id is not None:
             _cleanup(incident_id, key)
 
@@ -267,8 +352,8 @@ def test_canonical_plan_approval_binds_exact_action_digest(monkeypatch):
             _cleanup(incident_id, key)
 
 
-def test_existing_pipeline_reports_missing_attribution_and_plan_without_success(monkeypatch):
-    """Current PostgreSQL baseline for the later positive acceptance test."""
+def test_existing_pipeline_persists_attribution_and_plan_without_execution(monkeypatch):
+    """Scenario A through the actual PostgreSQL pipeline."""
     monkeypatch.setenv("CHA_BAGAN_STORE_BACKEND", "postgres")
     monkeypatch.setenv("CHA_BAGAN_PIPELINE_PROFILE", "signals_real")
     _install_schema()
@@ -284,12 +369,15 @@ def test_existing_pipeline_reports_missing_attribution_and_plan_without_success(
         assert response.status_code == 202, response.text
         run = response.json()
         incident_id = run["incident_id"]
-        assert run["pipeline"]["termination_reason"] == "ATTRIBUTOR_UNAVAILABLE"
+        assert run["pipeline"]["termination_reason"] is None
         assert run["pipeline"]["remediation_enabled"] is False
 
         view = client.get(f"/api/v1/incidents/{incident_id}").json()
         assert view["impact"]["users_failed_requests"] > 0
         assert view["severity"] == "SEV-1"
+        assert view["dependency_graph"]["nodes"]
+        assert view["attribution"]["decision"] == "proposed"
+        assert view["plans"][0]["approval_state"] == "pending"
         history = client.get(f"/api/v1/history/{incident_id}")
         assert history.status_code == 200
         events = history.json()["items"]
@@ -297,8 +385,9 @@ def test_existing_pipeline_reports_missing_attribution_and_plan_without_success(
         assert any(event["payload"].get("stage") == "observe" for event in events)
         assert any(event["payload"].get("stage") == "correlate" for event in events)
         assert any(event["payload"].get("stage") == "impact" for event in events)
-        assert not any(event["event_type"] in ("plan_proposed", "action_executed")
-                       for event in events)
+        assert any(event["event_type"] == "plan_proposed" for event in events)
+        assert any(event["payload"].get("change_records") for event in events)
+        assert not any(event["event_type"] == "action_executed" for event in events)
 
         # Even an apparently actionable request cannot cross the kill switch.
         if not ledger.get_kill_state()["kill_enabled"]:

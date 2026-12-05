@@ -59,6 +59,7 @@ from backend.domain.safety.plan import plan_recovery
 from backend.domain.signals.evaluation import evaluate_sli
 from backend.domain.signals.impact import measure_impact
 from backend.intelligence.evidence.correlator import correlate
+from backend.intelligence.evidence.attribution import attribute
 
 
 @dataclass(frozen=True)
@@ -287,6 +288,7 @@ class SyntheticIncidentService:
                 normalize_requests=normalize_requests,
                 evaluate_sli=evaluate_sli,
                 correlate=correlate,
+                attribute=attribute,
                 measure_impact=measure_impact,
                 plan_recovery=plan_recovery,
             )
