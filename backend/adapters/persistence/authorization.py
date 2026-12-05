@@ -380,7 +380,8 @@ class PostgresAuthorization:
         if destination is LifecycleState.PLANNING:
             cur.execute(
                 "SELECT 1 FROM platform_audit.events WHERE stream_id = %s "
-                "AND body->>'event_type' IN ('cause_attributed', 'attribution_corrected') LIMIT 1",
+                "AND body->>'event_type' IN ('cause_attributed', 'attribution_corrected') "
+                "AND body->'payload'->'learning_only' IS DISTINCT FROM 'true'::jsonb LIMIT 1",
                 (incident_id,),
             )
             if cur.fetchone() is None:
@@ -547,7 +548,8 @@ class PostgresAuthorization:
                 else:
                     cur.execute("SELECT count(*) FROM platform_audit.events "
                                 "WHERE stream_id = %s AND stream_version > %s "
-                                "AND body->>'event_type' = ANY(%s)",
+                                "AND body->>'event_type' = ANY(%s) "
+                                "AND body->'payload'->'learning_only' IS DISTINCT FROM 'true'::jsonb",
                                 (incident_id, approval[2], _APPROVAL_INVALIDATING_EVENTS))
                     if cur.fetchone()[0]:
                         reason = "APPROVAL_REQUIRED"
@@ -735,7 +737,8 @@ class PostgresAuthorization:
                         cur.execute(
                             "SELECT count(*) FROM platform_audit.events "
                             "WHERE stream_id = %s AND stream_version > %s "
-                            "AND body->>'event_type' = ANY(%s)",
+                            "AND body->>'event_type' = ANY(%s) "
+                            "AND body->'payload'->'learning_only' IS DISTINCT FROM 'true'::jsonb",
                             (incident_id, approval[2], _APPROVAL_INVALIDATING_EVENTS),
                         )
                         if cur.fetchone()[0]:
@@ -927,7 +930,8 @@ class PostgresAuthorization:
             if approval and (plan_version is None or int(approval[1]) == plan_version):
                 cur.execute("SELECT count(*) FROM platform_audit.events "
                             "WHERE stream_id = %s AND stream_version > %s "
-                            "AND body->>'event_type' = ANY(%s)",
+                            "AND body->>'event_type' = ANY(%s) "
+                            "AND body->'payload'->'learning_only' IS DISTINCT FROM 'true'::jsonb",
                             (incident_id, approval[2], _APPROVAL_INVALIDATING_EVENTS))
                 if cur.fetchone()[0] == 0:
                     refs = (f"approval:{incident_id}:{action_digest}:{approval[0]}",)
@@ -1217,7 +1221,8 @@ class PostgresAuthorization:
                 "SELECT 1 FROM platform_audit.events "
                 "WHERE stream_id = %s AND stream_version > %s "
                 "AND body->>'event_type' IN ('verification_failed', 'incident_reopened', "
-                "'plan_proposed', 'plan_edited', 'attribution_corrected') LIMIT 1",
+                "'plan_proposed', 'plan_edited', 'attribution_corrected') "
+                "AND body->'payload'->'learning_only' IS DISTINCT FROM 'true'::jsonb LIMIT 1",
                 (incident_id, ver_stream_version),
             )
             if cur.fetchone() is not None:

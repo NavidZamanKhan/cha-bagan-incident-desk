@@ -108,11 +108,20 @@ def test_investigate_fails_closed_without_runner_and_blocks_agent_writes(monkeyp
     monkeypatch.delenv("CHA_BAGAN_PG_PASSWORD_FILE", raising=False)
     monkeypatch.setenv("CHA_BAGAN_STORE_BACKEND", "memory")
 
-    # 1. Fail-closed when no AgentLoop runner is mounted.
+    def trusted_oncall(_request):
+        return Actor("sre-oncall-1", ActorRole.SRE_ON_CALL)
+
+    # 1. Fail-closed when no AgentLoop runner is mounted (and 403 when unauthenticated).
     import backend.api.app as app_mod
 
     monkeypatch.setattr(app_mod, "build_deterministic_agent_runner", lambda: None)
-    client_no_agent = TestClient(create_app())
+    client_no_auth = TestClient(create_app())
+    run_unauth = client_no_auth.post("/api/v1/runs", json={"dataset_ref": "corrected/scenario-A.compact.json"}).json()
+    assert client_no_auth.post(f"/api/v1/incidents/{run_unauth['incident_id']}/investigate").status_code == 403
+
+    client_no_agent = TestClient(
+        create_app(actor_provider=trusted_oncall, trusted_subjects=frozenset({"sre-oncall-1"}))
+    )
     run = client_no_agent.post("/api/v1/runs", json={"dataset_ref": "corrected/scenario-A.compact.json"}).json()
     inc_id = run["incident_id"]
     unavail = client_no_agent.post(f"/api/v1/incidents/{inc_id}/investigate")
@@ -168,7 +177,13 @@ def test_investigate_fails_closed_without_runner_and_blocks_agent_writes(monkeyp
             proposal_refs=("proposal:prop-1",),
         )
 
-    client = TestClient(create_app(agent_runner=fake_agent_runner))
+    client = TestClient(
+        create_app(
+            agent_runner=fake_agent_runner,
+            actor_provider=trusted_oncall,
+            trusted_subjects=frozenset({"sre-oncall-1"}),
+        )
+    )
     run2 = client.post("/api/v1/runs", json={"dataset_ref": "corrected/scenario-A.compact.json"}).json()
     inc2 = run2["incident_id"]
     inv = client.post(f"/api/v1/incidents/{inc2}/investigate")

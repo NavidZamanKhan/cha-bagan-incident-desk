@@ -100,6 +100,36 @@ def project_incident(events: tuple[EventEnvelope, ...]) -> IncidentView:
                     remaining=float(b["remaining"]) if b.get("remaining") is not None else None,
                     basis=BudgetBasis(str(b["basis"])),
                 )
+        if event.event_type is EventType.SEVERITY_CHANGED and isinstance(event.payload.get("severity"), str):
+            projected_severity = Severity(str(event.payload["severity"]))
+            if isinstance(event.payload.get("severity_reason"), str):
+                projected_sev_reason = event.payload["severity_reason"]
+            imp = event.payload.get("impact")
+            if isinstance(imp, dict):
+                projected_impact = ImpactSummary(
+                    observed=str(imp.get("observed", "")),
+                    potential=str(imp.get("potential", "")),
+                    users_failed_requests=(
+                        int(imp["users_failed_requests"])
+                        if imp.get("users_failed_requests") is not None
+                        else None
+                    ),
+                    merchant_count=(
+                        int(imp["merchant_count"])
+                        if imp.get("merchant_count") is not None
+                        else None
+                    ),
+                    attempts=(
+                        int(imp["attempts"])
+                        if imp.get("attempts") is not None
+                        else None
+                    ),
+                    amplification=(
+                        float(imp["amplification"])
+                        if imp.get("amplification") is not None
+                        else None
+                    ),
+                )
         if event.event_type is EventType.INCIDENT_REOPENED:
             verification = None
         elif isinstance(event.payload.get("verification"), dict):
@@ -127,7 +157,8 @@ def project_incident(events: tuple[EventEnvelope, ...]) -> IncidentView:
                 decision = HumanDecisionState.EDITED
         elif event.event_type is EventType.PLAN_EDITED:
             decision = HumanDecisionState.EDITED
-        elif event.event_type is EventType.ATTRIBUTION_CORRECTED:
+        elif (event.event_type is EventType.ATTRIBUTION_CORRECTED
+              and event.payload.get("learning_only") is not True):
             decision = HumanDecisionState.TAKEN_OVER
             if "after" in event.payload:
                 try:
@@ -146,6 +177,11 @@ def project_incident(events: tuple[EventEnvelope, ...]) -> IncidentView:
         if sli_integrated
         else "Provisional intake; signal evaluation has not run"
     )
+    env_name = (
+        "synthetic-generated"
+        if first.payload.get("provenance") == "synthetic_generated"
+        else "fixture-replay"
+    )
     return IncidentView(
         incident_id=first.stream_id,
         run_id=first.run_id,
@@ -156,7 +192,7 @@ def project_incident(events: tuple[EventEnvelope, ...]) -> IncidentView:
         decision=decision,
         severity=severity,
         severity_reason=severity_reason or sev_reason,
-        scope=Scope(environment="fixture-replay", service=first.payload.get("service")),
+        scope=Scope(environment=env_name, service=first.payload.get("service")),
         impact=impact,
         sli_refs=sli_refs,
         attribution=attribution,
@@ -179,13 +215,20 @@ class ReplayIntake:
         key: str,
         metric_ids: tuple[str, ...],
         service: str | None = None,
+        provenance: str = "fixture",
+        idempotency_payload: dict[str, Any] | None = None,
+        synthetic_params: dict[str, Any] | None = None,
     ) -> tuple[Run, str, bool]:
-        digest = canonical_payload_digest({
-            "dataset_ref": run.dataset_ref,
-            "reading": run.reading.value,
-            "source_hash": run.source_hash,
-            "config_version": run.config_version,
-        })
+        digest = canonical_payload_digest(
+            idempotency_payload
+            if idempotency_payload is not None
+            else {
+                "dataset_ref": run.dataset_ref,
+                "reading": run.reading.value,
+                "source_hash": run.source_hash,
+                "config_version": run.config_version,
+            }
+        )
         previous = self.store.lookup_command("replay-intake", key)
         if previous is not None:
             if previous.payload_digest != digest:
@@ -196,6 +239,21 @@ class ReplayIntake:
 
         incident_id = f"inc-{run.id}"
         now = datetime.now(UTC).isoformat()
+        intake_payload: dict[str, Any] = {
+            "run": {
+                "id": run.id, "dataset_ref": run.dataset_ref, "reading": run.reading.value,
+                "source_hash": run.source_hash, "clock_mode": run.clock_mode.value,
+                "original_window": vars(run.original_window), "mapped_window": vars(run.mapped_window),
+                "adapter_profile": run.adapter_profile, "config_version": run.config_version,
+                "status": run.status.value, "seed": run.seed,
+            },
+            "service": service,
+            "provenance": provenance,
+            "provisional": True,
+            "trace_id": current_trace_id(),
+        }
+        if synthetic_params is not None:
+            intake_payload["synthetic_params"] = dict(synthetic_params)
         event = EventEnvelope(
             event_id=f"evt-{uuid4()}", stream_id=incident_id, stream_version=1,
             event_type=EventType.INCIDENT_DETECTED, schema_version=1,
@@ -204,14 +262,7 @@ class ReplayIntake:
             entity_id=incident_id, correlation_id=current_correlation_id() or run.id,
             run_id=run.id,
             evidence_refs=tuple(f"ev-{run.id}-metric-{item}" for item in metric_ids),
-            payload={"run": {
-                "id": run.id, "dataset_ref": run.dataset_ref, "reading": run.reading.value,
-                "source_hash": run.source_hash, "clock_mode": run.clock_mode.value,
-                "original_window": vars(run.original_window), "mapped_window": vars(run.mapped_window),
-                "adapter_profile": run.adapter_profile, "config_version": run.config_version,
-                "status": run.status.value, "seed": run.seed,
-            }, "service": service, "provenance": "fixture", "provisional": True,
-                "trace_id": current_trace_id()},
+            payload=intake_payload,
         )
         reservation = CommandReservation(
             scope_key="replay-intake", idempotency_key=key, payload_digest=digest,

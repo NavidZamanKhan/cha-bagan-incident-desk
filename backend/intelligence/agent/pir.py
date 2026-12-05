@@ -7,8 +7,9 @@ Strict architectural boundary (AGENTS.md §3):
   `None` verbatim for missing impact, budget, or verification records.
 """
 
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import replace
+from typing import Any
 
 from backend.contracts import (
     Attribution,
@@ -131,7 +132,7 @@ def _build_causal_narrative(
             )
 
     if not receipts:
-        parts.append("Actions: none recorded.")
+        parts.append("Actions: no verified effect receipts available.")
     else:
         action_bits = [
             f"{receipt.command_id} on {receipt.target} (status={receipt.status.value})"
@@ -338,3 +339,159 @@ def generate_post_incident_review(
         corrections=sanitized_corrections,
         evidence_refs=grounded_refs,
     )
+
+
+def _format_optional_scalar(value: Any) -> str:
+    """Format an optional scalar value, preserving `None` as 'Unknown'."""
+    if value is None:
+        return "Unknown"
+    if isinstance(value, bool):
+        return "yes" if value else "no"
+    return str(value)
+
+
+def _format_correction_endpoint(endpoint: Mapping[str, Any]) -> str:
+    """Render a correction endpoint (`before` or `after`) preferring its `ref`."""
+    ref = endpoint.get("ref")
+    if isinstance(ref, str) and ref.strip():
+        return ref.strip()
+    gap = endpoint.get("gap")
+    if isinstance(gap, str) and gap.strip():
+        return gap.strip()
+    if endpoint:
+        pairs = ", ".join(f"{key}={endpoint[key]}" for key in sorted(endpoint))
+        return f"{{{pairs}}}"
+    return "Unknown"
+
+
+def format_pir_markdown(review: PostIncidentReview) -> str:
+    """Render a strictly evidence-grounded Markdown PIR from `PostIncidentReview`.
+
+    Preserves `"Unknown"` for any `None` field (never coercing `None` to `0`)
+    and only emits citations present in `review`.
+    """
+    lines: list[str] = [
+        f"# Post-Incident Review: {review.incident_id}",
+        "",
+        f"- **Incident ID:** `{review.incident_id}`",
+        f"- **Run ID:** `{review.run_id}`",
+        f"- **Timeline Events:** {len(review.timeline_event_ids)}",
+        "",
+        "## Causal Narrative",
+        "",
+        review.causal_narrative.strip() if review.causal_narrative.strip() else "Unknown",
+        "",
+        "## Customer Impact & Error Budget",
+        "",
+        "### Customer Impact",
+        "",
+    ]
+
+    if review.impact is None:
+        lines.append("- **Status:** Unknown (no impact summary recorded)")
+    else:
+        lines.extend(
+            [
+                f"- **Observed:** {review.impact.observed or 'Unknown'}",
+                f"- **Potential:** {review.impact.potential or 'Unknown'}",
+                f"- **Users / Failed Requests:** {_format_optional_scalar(review.impact.users_failed_requests)}",
+                f"- **Attempts:** {_format_optional_scalar(review.impact.attempts)}",
+                f"- **Merchant Count:** {_format_optional_scalar(review.impact.merchant_count)}",
+                f"- **Amplification:** {_format_optional_scalar(review.impact.amplification)}",
+            ]
+        )
+
+    lines.extend(["", "### Error Budget", ""])
+    if review.budget is None:
+        lines.append("- **Status:** Unknown (no error budget recorded)")
+    else:
+        lines.extend(
+            [
+                f"- **Horizon (s):** {_format_optional_scalar(review.budget.horizon_s)}",
+                f"- **Basis:** {review.budget.basis.value}",
+                f"- **Allowance:** {_format_optional_scalar(review.budget.allowance)}",
+                f"- **Spent:** {_format_optional_scalar(review.budget.spent)}",
+                f"- **Remaining:** {_format_optional_scalar(review.budget.remaining)}",
+            ]
+        )
+
+    lines.extend(["", "## Remediation Actions", ""])
+    if not review.actions:
+        lines.append("No remediation actions recorded.")
+    else:
+        for action in review.actions:
+            refs_text = (
+                ", ".join(f"`{ref}`" for ref in action.evidence_refs)
+                if action.evidence_refs
+                else "none"
+            )
+            lines.append(
+                f"- **`{action.command_id}`** on `{action.target}` "
+                f"(status: `{action.status.value}`, effect_key: `{action.effect_key}`, "
+                f"applied_at: {_format_optional_scalar(action.applied_at)}, "
+                f"provider_ref: {_format_optional_scalar(action.provider_ref)}, "
+                f"evidence_refs: {refs_text})"
+            )
+
+    lines.extend(["", "## Dual-Verdict Verification", ""])
+    if review.verification is None:
+        lines.extend(
+            [
+                "- **Disposition:** Unknown",
+                "- **Cause Removed:** Unknown",
+                "- **Symptom Resolved:** Unknown",
+                "- **Remaining Gap:** Unknown",
+            ]
+        )
+    else:
+        remaining_gap = (
+            review.verification.remaining_gap.strip()
+            if review.verification.remaining_gap and review.verification.remaining_gap.strip()
+            else "None"
+        )
+        lines.extend(
+            [
+                f"- **Verification ID:** `{review.verification.id}`",
+                f"- **Action Ref:** `{review.verification.action_ref}`",
+                f"- **Disposition:** `{review.verification.disposition.value}`",
+                f"- **Cause Removed:** {_format_optional_scalar(review.verification.cause_removed)}",
+                f"- **Symptom Resolved:** {_format_optional_scalar(review.verification.symptom_resolved)}",
+                f"- **Coverage:** {_format_optional_scalar(review.verification.coverage)}",
+                f"- **Remaining Gap:** {remaining_gap}",
+            ]
+        )
+
+    lines.extend(["", "## Operator Corrections History", ""])
+    if not review.corrections:
+        lines.append("No operator corrections recorded.")
+    else:
+        for index, correction in enumerate(review.corrections, start=1):
+            before_label = _format_correction_endpoint(correction.before)
+            after_label = _format_correction_endpoint(correction.after)
+            supersedes_text = correction.supersedes if correction.supersedes is not None else "None"
+            refs_text = (
+                ", ".join(f"`{ref}`" for ref in correction.evidence_refs)
+                if correction.evidence_refs
+                else "none"
+            )
+            lines.append(
+                f"{index}. `{correction.id}`: `{before_label}` -> `{after_label}` | "
+                f"reviewer: `{correction.reviewer}` | rationale: {correction.rationale} | "
+                f"supersedes: `{supersedes_text}` | evidence_refs: {refs_text}"
+            )
+
+    lines.extend(["", "## Open Gaps", ""])
+    if not review.gaps:
+        lines.append("No open gaps recorded.")
+    else:
+        for gap in review.gaps:
+            lines.append(f"- `{gap}`")
+
+    lines.extend(["", "## Verified Evidence References", ""])
+    if not review.evidence_refs:
+        lines.append("No verified evidence references recorded.")
+    else:
+        for ref in review.evidence_refs:
+            lines.append(f"- `{ref}`")
+
+    return "\n".join(lines) + "\n"
