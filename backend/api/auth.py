@@ -8,7 +8,7 @@ import json
 import re
 from pathlib import Path
 
-from backend.contracts import Actor, ActorRole
+from backend.contracts import Actor, ActorRole, Scope
 
 _SESSION_ROLES = frozenset({ActorRole.SRE_ON_CALL, ActorRole.SRE_LEAD,
                             ActorRole.MESH_OWNER, ActorRole.SERVICE_OWNER,
@@ -25,8 +25,10 @@ class BearerIdentities:
             raise ValueError("Invalid authentication principals file")
         identities: dict[str, Actor] = {}
         subjects: set[str] = set()
+        grants: dict[str, frozenset[str]] = {}
         for row in raw["principals"]:
-            if not isinstance(row, dict) or set(row) != {"subject", "role", "token_sha256"}:
+            if not isinstance(row, dict) or not {"subject", "role", "token_sha256"} <= set(row) \
+                    or set(row) - {"subject", "role", "token_sha256", "owned_services", "owned_clusters"}:
                 raise ValueError("Invalid authentication principal")
             subject, digest = row["subject"], row["token_sha256"]
             try:
@@ -37,10 +39,32 @@ class BearerIdentities:
                     or not isinstance(digest, str) or not _DIGEST.fullmatch(digest)
                     or role not in _SESSION_ROLES or digest in identities or subject in subjects):
                 raise ValueError("Invalid or duplicate authentication principal")
+            grant_key = ("owned_services" if role is ActorRole.SERVICE_OWNER else
+                         "owned_clusters" if role is ActorRole.MESH_OWNER else None)
+            if (grant_key is None and ("owned_services" in row or "owned_clusters" in row)) or \
+                    (grant_key is not None and any(k in row for k in
+                     ({"owned_services", "owned_clusters"} - {grant_key}))):
+                raise ValueError("Ownership grants do not match role")
+            values = row.get(grant_key, []) if grant_key else []
+            if not isinstance(values, list) or any(not isinstance(v, str) or not v.strip()
+                                                   or v != v.strip() for v in values) or \
+                    len(values) != len(set(values)):
+                raise ValueError("Invalid ownership grants")
             identities[digest] = Actor(subject, role)
             subjects.add(subject)
+            grants[subject] = frozenset(values)
         self._identities = identities
         self.subjects = frozenset(subjects)
+        self._grants = grants
+
+    def may_access(self, actor: Actor, scope: Scope) -> bool:
+        if actor.role in (ActorRole.SRE_ON_CALL, ActorRole.SRE_LEAD):
+            return True
+        if actor.role is ActorRole.SERVICE_OWNER:
+            return bool(scope.service and scope.service in self._grants.get(actor.subject, ()))
+        if actor.role is ActorRole.MESH_OWNER:
+            return bool(scope.cluster and scope.cluster in self._grants.get(actor.subject, ()))
+        return False
 
     def authenticate(self, authorization: str | None) -> Actor | None:
         if not authorization or not authorization.startswith("Bearer "):

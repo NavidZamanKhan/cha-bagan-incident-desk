@@ -51,7 +51,10 @@ def test_replay_intake_and_read_routes():
         assert "SIGNAL_ENGINE_PENDING" in incident["gaps"]
         assert any(item["incident_id"] == run["incident_id"]
                    for item in client.get("/api/v1/incidents").json()["items"])
-        events = client.get(f"/api/v1/history/{run['incident_id']}").json()["items"]
+        lead = Actor("read-route-lead", ActorRole.SRE_LEAD)
+        readable = TestClient(create_app(actor_provider=lambda _request: lead,
+                                          trusted_subjects=frozenset({lead.subject})))
+        events = readable.get(f"/api/v1/history/{run['incident_id']}").json()["items"]
         assert len(events) == 3
         assert events[0]["payload"]["provisional"] is True
         assert events[1]["payload"]["stage"] == "collect"
