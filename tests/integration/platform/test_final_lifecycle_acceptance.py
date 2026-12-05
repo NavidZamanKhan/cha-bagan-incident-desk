@@ -37,6 +37,23 @@ def _app() -> tuple[TestClient, Actor]:
     return TestClient(app), lead
 
 
+def _bearer_app(monkeypatch, tmp_path) -> tuple[TestClient, Actor, dict[str, str]]:
+    lead = Actor(f"lifecycle-lead-{uuid4().hex}", ActorRole.SRE_LEAD)
+    token = secrets.token_urlsafe(48)
+    principals = tmp_path / "principals.json"
+    principals.write_text(json.dumps({"principals": [{
+        "subject": lead.subject, "role": lead.role.value,
+        "token_sha256": hashlib.sha256(token.encode()).hexdigest(),
+    }]}), encoding="utf-8")
+    monkeypatch.setenv("CHA_BAGAN_AUTH_PRINCIPALS_FILE", str(principals))
+    client = TestClient(create_app())
+    headers = {"Authorization": f"Bearer {token}"}
+    assert client.post("/api/v1/session", headers=headers).json() == {
+        "subject": lead.subject, "role": lead.role.value,
+    }
+    return client, lead, headers
+
+
 def _cleanup(incident_id: str, intake_key: str) -> None:
     with _connect() as conn, conn.cursor() as cur:
         cur.execute("DELETE FROM platform_audit.notification_deliveries WHERE incident_id = %s",
@@ -81,20 +98,8 @@ def test_generated_lifecycle_acceptance_is_explicitly_blocked_until_merged(monke
     """
     monkeypatch.setenv("CHA_BAGAN_STORE_BACKEND", "postgres")
     monkeypatch.setenv("CHA_BAGAN_PIPELINE_PROFILE", "signals_real")
-    lead = Actor(f"lifecycle-lead-{uuid4().hex}", ActorRole.SRE_LEAD)
-    token = secrets.token_urlsafe(48)
-    principals = tmp_path / "principals.json"
-    principals.write_text(json.dumps({"principals": [{
-        "subject": lead.subject, "role": lead.role.value,
-        "token_sha256": hashlib.sha256(token.encode()).hexdigest(),
-    }]}), encoding="utf-8")
-    monkeypatch.setenv("CHA_BAGAN_AUTH_PRINCIPALS_FILE", str(principals))
     _install_schema()
-    client = TestClient(create_app())
-    headers = {"Authorization": f"Bearer {token}"}
-    assert client.post("/api/v1/session", headers=headers).json() == {
-        "subject": lead.subject, "role": lead.role.value,
-    }
+    client, lead, headers = _bearer_app(monkeypatch, tmp_path)
     routes = {route.path for route in client.app.routes}
     assert "/api/v1/runs" in routes
     if "/api/v1/synthetic/incidents" not in routes:
@@ -142,6 +147,61 @@ def test_generated_lifecycle_acceptance_is_explicitly_blocked_until_merged(monke
     finally:
         if incident_id is not None:
             _cleanup(incident_id, key)
+
+
+def test_generated_r8_slo_is_measured_scoped_and_durable(monkeypatch, tmp_path):
+    monkeypatch.setenv("CHA_BAGAN_STORE_BACKEND", "postgres")
+    monkeypatch.setenv("CHA_BAGAN_PIPELINE_PROFILE", "signals_real")
+    _install_schema()
+    client, _lead, headers = _bearer_app(monkeypatch, tmp_path)
+    key = f"r8-g1-{uuid4()}"
+    incident_id = None
+    try:
+        generated = client.post("/api/v1/synthetic/incidents", headers={
+            **headers, "Idempotency-Key": key,
+        }, json={
+            "target_service": "ledger-service",
+            "mechanism": "connection_pool_exhaustion",
+            "request_volume": 500,
+            "failure_rate": 0.14,
+            "duration_s": 300,
+            "seed": 888,
+        })
+        assert generated.status_code == 202, generated.text
+        incident_id = generated.json()["incident_id"]
+        route = f"/api/v1/incidents/{incident_id}/slo"
+        assert client.get(route).status_code == 403
+        body = client.get(route, headers=headers).json()
+        assert body["status"] == "measured"
+        assert body["run_id"] == generated.json()["id"]
+        assert body["sli"]["quality"] == "measured"
+        assert body["sli"]["bad"] > 0
+        assert body["sli"]["objective"] > 0
+        assert body["sli"]["budget"]["spent"] is not None
+        assert body["sli"]["budget"]["remaining"] is not None
+        assert body["sli"]["tiers"][0]["burn_short"] is not None
+        assert body["sli"]["tiers"][0]["burn_long"] is None
+        assert TestClient(create_app()).get(route, headers=headers).json() == body
+    finally:
+        if incident_id is not None:
+            _cleanup(incident_id, key)
+
+
+def test_r8_slo_reports_unavailable_without_integrated_measurement(monkeypatch):
+    monkeypatch.setenv("CHA_BAGAN_STORE_BACKEND", "memory")
+    monkeypatch.setenv("CHA_BAGAN_PIPELINE_PROFILE", "contract_double")
+    lead = Actor("slo-unavailable-lead", ActorRole.SRE_LEAD)
+    client = TestClient(create_app(actor_provider=lambda _request: lead,
+                                   trusted_subjects=frozenset({lead.subject})))
+    started = client.post("/api/v1/runs", json={
+        "dataset_ref": "corrected/scenario-A.compact.json",
+    }, headers={"Idempotency-Key": f"r8-unavailable-{uuid4()}"})
+    assert started.status_code == 202
+    response = client.get(f"/api/v1/incidents/{started.json()['incident_id']}/slo")
+    assert response.status_code == 200
+    assert response.json()["status"] == "unavailable"
+    assert response.json()["sli"] is None
+    assert "SLI_UNAVAILABLE" in response.json()["gaps"]
 
 
 def test_canonical_plan_approval_binds_exact_action_digest(monkeypatch):

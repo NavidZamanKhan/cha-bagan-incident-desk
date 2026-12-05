@@ -812,6 +812,30 @@ def create_app(
             raise HTTPException(404, "History not found")
         return {"items": jsonable_encoder(events), "next_cursor": None}
 
+    @app.get("/api/v1/incidents/{incident_id}/slo")
+    def incident_slo(incident_id: str, request: Request, store: Store):
+        actor = trusted_actor(request)
+        events = store.read(incident_id)
+        if not events:
+            raise HTTPException(404, "Incident not found")
+        view = store.load_projection(incident_id)
+        if view is None:
+            raise HTTPException(404, "Incident not found")
+        require_scope(actor, view.scope)
+        sli = latest_sli_summary(events)
+        gaps = tuple(dict.fromkeys(
+            gap for event in events if event.payload.get("stage") in ("observe", "correlate")
+            for gap in event.payload.get("gaps", ()) if isinstance(gap, str)
+        ))
+        return {
+            "incident_id": incident_id,
+            "run_id": events[0].run_id,
+            "status": ("measured" if sli and sli.get("quality") == "measured" else
+                       "insufficient_data" if sli else "unavailable"),
+            "sli": sli,
+            "gaps": gaps if sli is not None else tuple(dict.fromkeys((*gaps, "SLI_UNAVAILABLE"))),
+        }
+
     @app.get("/api/v1/incidents/{incident_id}/trajectory")
     def trajectory(incident_id: str, store: Store):
         events = store.read(incident_id)
