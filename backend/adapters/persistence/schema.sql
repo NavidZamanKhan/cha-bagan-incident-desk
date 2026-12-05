@@ -317,3 +317,29 @@ CREATE TABLE IF NOT EXISTS platform_audit.deadman_heartbeats (
     status text NOT NULL CHECK (status IN ('healthy', 'degraded', 'critical')),
     detail jsonb NOT NULL DEFAULT '{}'::jsonb
 );
+
+-- Explicitly provisioned only in an isolated demo database. Schema install does not enable it.
+CREATE TABLE IF NOT EXISTS platform_audit.demo_environment (
+    isolation_id text PRIMARY KEY,
+    database_name text NOT NULL UNIQUE,
+    provisioned_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS platform_audit.demo_sessions (
+    token_digest text PRIMARY KEY,
+    subject text NOT NULL,
+    role text NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    expires_at timestamptz NOT NULL,
+    revoked_at timestamptz
+);
+CREATE INDEX IF NOT EXISTS demo_sessions_expiry_idx
+    ON platform_audit.demo_sessions (expires_at);
+CREATE TABLE IF NOT EXISTS platform_audit.demo_session_audit (
+    audit_id bigserial PRIMARY KEY,
+    requester_digest text NOT NULL,
+    requested_role text,
+    outcome text NOT NULL,
+    recorded_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS demo_session_audit_rate_idx
+    ON platform_audit.demo_session_audit (requester_digest, recorded_at DESC);

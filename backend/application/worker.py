@@ -13,7 +13,7 @@ import os
 import signal
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -124,12 +124,15 @@ class OutboxWorker:
         )
 
     def _base_payload(self, admission: OutboxAdmission, fence: int, **extra: Any) -> dict[str, Any]:
+        requested = admission.command_payload or {}
         return {
             "outbox_id": admission.outbox_id,
             "fence": fence,
             "worker_id": self.worker_id,
             "effect_key": admission.effect_key,
             "action_digest": admission.action_digest,
+            "requested_target": requested.get("target"),
+            "requested_target_revision": requested.get("target_revision"),
             "simulated": True,
             "external_execution": False,
             "delivery_semantics": DELIVERY_SEMANTICS,
@@ -196,6 +199,13 @@ class OutboxWorker:
             )
 
         if receipt.status is ReceiptStatus.APPLIED:
+            if (receipt.effect_key != admission.effect_key
+                    or receipt.target != command.target
+                    or not receipt.provider_ref or not receipt.applied_at):
+                return self._complete_ambiguous(
+                    admission, fence, actor, idem_key,
+                    "Applied provider receipt does not match the admitted effect and target",
+                )
             if self.saga_store is not None:
                 saga_id = f"saga-{outbox_id}"
                 self.saga_store.create_or_load_saga(
@@ -228,8 +238,9 @@ class OutboxWorker:
                 incident_id=admission.incident_id, run_id=admission.run_id, actor=actor,
                 final_status="applied", event_type=EventType.ACTION_EXECUTED,
                 event_payload=self._base_payload(
-                    admission, fence, provider_ref=receipt.provider_ref,
-                    applied_at=receipt.applied_at, reconciled=False,
+                    admission, fence, target=receipt.target,
+                    provider_ref=receipt.provider_ref, applied_at=receipt.applied_at,
+                    receipt=asdict(receipt), reconciled=False,
                 ),
                 provider_ref=receipt.provider_ref, idempotency_key=idem_key,
             )
@@ -394,8 +405,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--max-cycles", type=int, default=None)
     args = parser.parse_args(argv)
 
-    if "CHA_BAGAN_PG_PASSWORD_FILE" not in os.environ:
-        print("PostgreSQL worker requires CHA_BAGAN_PG_PASSWORD_FILE", file=sys.stderr)
+    if not (os.getenv("CHA_BAGAN_PG_PASSWORD_FILE") or os.getenv("CHA_BAGAN_PG_DSN")):
+        print("PostgreSQL worker requires CHA_BAGAN_PG_DSN or password file", file=sys.stderr)
         return 2
     if not args.provider_db:
         print("Simulated worker requires --provider-db or CHA_BAGAN_SIM_PROVIDER_DB",

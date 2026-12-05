@@ -25,6 +25,7 @@ from backend.contracts import (
     EventEnvelope,
     EventType,
     EvidenceBundle,
+    EvidenceKind,
     ImpactAssessment,
     MeasureImpactFn,
     NormalizeRequestsFn,
@@ -43,6 +44,8 @@ from backend.contracts import (
     canonical_payload_digest,
 )
 from backend.intelligence.agent.learning import check_evidence_path
+from backend.intelligence.evidence.correlator import ALL_CHANGE_SOURCES
+from backend.intelligence.evidence.target_normalizer import build_change_window
 
 STAGES = ("collect", "observe", "correlate", "attribute", "decide", "remediate", "verify", "learn")
 
@@ -368,6 +371,19 @@ class PipelineOrchestrator:
             self._record(incident_id, run, "correlate", EventType.STAGE_STOPPED, "failed",
                          reason=f"STAGE_ERROR:{type(exc).__name__}", gaps=("STAGE_ERROR",))
             return pipeline_progress(self.store.read(incident_id))
+        change_refs = {item.source_ref for item in bundle.evidence
+                       if item.kind in (EvidenceKind.CHANGE, EvidenceKind.CONTROLLER)}
+        if not changes and change_refs:
+            try:
+                change_result = self.components.queries.changes.list(
+                    scope, build_change_window(run.original_window, 3600),
+                    ALL_CHANGE_SOURCES, context,
+                )
+                if change_result.value is not None and change_result.value.next_cursor is None:
+                    changes = tuple(item for item in change_result.value.items
+                                    if item.run_id == run.id and item.source_ref in change_refs)
+            except Exception:  # noqa: BLE001 - missing change records must not be invented
+                changes = ()
         gaps = tuple(item.code for item in bundle.missing)
         self._record(incident_id, run, "correlate", EventType.EVIDENCE_LINKED,
                      "simulated" if simulated_output else "complete",
@@ -384,7 +400,8 @@ class PipelineOrchestrator:
                          {"code": item.code, "source": item.source,
                           "retryable": item.retryable}
                          for item in bundle.missing
-                     ]})
+                     ], "change_records": [asdict(item) for item in changes],
+                     "dependency_graph": asdict(bundle.graph)})
         evidence_refs = tuple(item.id for item in bundle.evidence)
         impact: ImpactAssessment | None = None
         impact_gap: str | None = None
@@ -419,8 +436,10 @@ class PipelineOrchestrator:
                          gaps=("ATTRIBUTOR_UNAVAILABLE",))
             return pipeline_progress(self.store.read(incident_id))
         try:
+            precedents = (self.learning.precedents(intake[0], scope)
+                          if self.learning is not None else Precedents())
             attribution: Attribution = self.components.attribute(
-                bundle, changes, Precedents(), context,
+                bundle, changes, precedents, context,
             )
             if not isinstance(attribution, Attribution) or check_evidence_path(bundle, attribution):
                 raise TypeError("Attributor returned incompatible result")
@@ -428,7 +447,7 @@ class PipelineOrchestrator:
             self._record(incident_id, run, "attribute", EventType.STAGE_STOPPED, "failed",
                          reason=f"STAGE_ERROR:{type(exc).__name__}", gaps=("STAGE_ERROR",))
             return pipeline_progress(self.store.read(incident_id))
-        if simulated_output or not bundle.evidence or gaps:
+        if simulated_output or not bundle.evidence:
             self._record(incident_id, run, "attribute", EventType.STAGE_STOPPED,
                          "simulated" if simulated_output else "stopped",
                          reason="SIMULATION_ONLY" if simulated_output else "EVIDENCE_INSUFFICIENT",
@@ -439,11 +458,14 @@ class PipelineOrchestrator:
                          details={"attribution": asdict(attribution)}
                          if not simulated_output and attribution.decision is AttributionDecision.ABSTAINED
                          else None)
-        elif attribution.decision is AttributionDecision.CONFIRMED:
+        elif attribution.decision in (AttributionDecision.PROPOSED, AttributionDecision.CONFIRMED):
             self._record(incident_id, run, "attribute", EventType.CAUSE_ATTRIBUTED, "complete",
+                         gaps=gaps,
                          summary={"attribution_id": attribution.id,
                                   "decision": attribution.decision.value},
-                         details={"attribution": asdict(attribution)},
+                         details={"attribution": asdict(attribution),
+                                  "provisional_proposal": attribution.decision is AttributionDecision.PROPOSED,
+                                  "human_confirmed": attribution.decision is AttributionDecision.CONFIRMED},
                          evidence_refs=tuple(item.id for item in bundle.evidence))
         else:
             self._record(incident_id, run, "attribute", EventType.CAUSE_DECLINED, "complete",
@@ -452,9 +474,9 @@ class PipelineOrchestrator:
                                   "decision": attribution.decision.value},
                          details={"attribution": asdict(attribution)})
         plan_gap = "AUTHORIZATION_NOT_IMPLEMENTED"
-        if simulated_output or not bundle.evidence or gaps:
+        if simulated_output or not bundle.evidence:
             plan_gap = "EVIDENCE_INSUFFICIENT"
-        elif attribution.decision is not AttributionDecision.CONFIRMED:
+        elif attribution.decision is AttributionDecision.ABSTAINED:
             plan_gap = "ATTRIBUTION_UNCONFIRMED"
         elif impact is None:
             plan_gap = impact_gap or "IMPACT_ENGINE_UNAVAILABLE"

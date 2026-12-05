@@ -53,6 +53,8 @@ from backend.adapters.verification.live_queries import (
     PrometheusRequestMetricsQuery,
 )
 from backend.api.auth import BearerIdentities
+from backend.api.cors import allowed_origins
+from backend.api.demo import COOKIE, DemoSessions
 from backend.application.agent_bridge import (
     AgentInvestigationService,
     AgentRunnerFn,
@@ -88,7 +90,6 @@ from backend.contracts import (
     AutonomyLevel,
     ClockMode,
     CommandRequest,
-    Correction,
     DataQuality,
     EffectReceipt,
     ErrorCode,
@@ -107,7 +108,6 @@ from backend.contracts import (
     Notification,
     Outcome,
     Queries,
-    PostIncidentReview,
     ReceiptStatus,
     Run,
     RunContext,
@@ -131,6 +131,7 @@ from backend.intelligence.agent.recommendations import (
     format_recommendation_item,
 )
 from backend.intelligence.evidence.correlator import correlate
+from backend.intelligence.evidence.attribution import attribute
 
 _ROOT = Path(__file__).resolve().parents[2] / "fixtures" / "corrected"
 _INDEX = _ROOT / "index.json"
@@ -140,6 +141,11 @@ class ReplayRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     dataset_ref: str
     reading: RunReading = RunReading.CORRECTED
+
+
+class DemoSessionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    role: ActorRole
 
 
 class SyntheticIncidentRequest(BaseModel):
@@ -323,12 +329,17 @@ def create_app(
     live_post_fix_source: Callable[[str, Run, EventEnvelope, Scope], PostFixEvidence | None] | None = None,
     trusted_sync_source: Callable[[str, Run, EventEnvelope], SyncObservation | None] | None = None,
 ) -> FastAPI:
-    configured_pg = "CHA_BAGAN_PG_PASSWORD_FILE" in os.environ
+    configured_pg = bool(os.getenv("CHA_BAGAN_PG_PASSWORD_FILE") or os.getenv("CHA_BAGAN_PG_DSN"))
     backend = os.getenv("CHA_BAGAN_STORE_BACKEND") or ("postgres" if configured_pg else "memory")
     if backend not in ("postgres", "memory"):
         raise ValueError(f"Unknown audit store backend: {backend}")
     if backend == "postgres" and not configured_pg:
-        raise ValueError("PostgreSQL mode requires CHA_BAGAN_PG_PASSWORD_FILE")
+        raise ValueError("PostgreSQL mode requires CHA_BAGAN_PG_PASSWORD_FILE or CHA_BAGAN_PG_DSN")
+    if (os.getenv("CHA_BAGAN_DEPLOYMENT_MODE") in ("render", "isolated-demo")
+            or os.getenv("RENDER") == "true") and backend != "postgres":
+        raise ValueError("Deployed platform requires PostgreSQL")
+    if os.getenv("CHA_BAGAN_DEPLOYMENT_MODE") not in (None, "local", "render", "isolated-demo"):
+        raise ValueError("Unknown deployment mode")
     audit_store = (PostgresAuditStore(project_incident) if backend == "postgres"
                    else MemoryAuditStore(project_incident))
     live_metrics_url = os.getenv("CHA_BAGAN_POSTFIX_PROMETHEUS_URL")
@@ -340,17 +351,20 @@ def create_app(
         )
     auth_file = os.getenv("CHA_BAGAN_AUTH_PRINCIPALS_FILE")
     identities = BearerIdentities(auth_file) if auth_file else None
+    demo = DemoSessions(identities, backend)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         if backend == "postgres":
             audit_store.check_ready()
+            demo.check_ready()
         yield
 
     app = FastAPI(title="Cha-Bagan Incident Desk", version="0.1.0", lifespan=lifespan)
     app.state.telemetry = configure_telemetry()
     configure_trace_hooks(current_correlation_id, current_trace_id, current_traceparent)
     app.state.audit_store = audit_store
+    app.state.demo_sessions = demo
     label_file = os.getenv("CHA_BAGAN_EVALUATION_LABELS_FILE")
     evaluation = (EvaluationDataset.model_validate_json(Path(label_file).read_bytes())
                   if label_file else None)
@@ -535,6 +549,7 @@ def create_app(
             normalize_requests=signals_sli[0],
             evaluate_sli=signals_sli[1],
             correlate=correlate,
+            attribute=attribute,
             measure_impact=measure_impact,
             plan_recovery=plan_recovery,
         )
@@ -555,7 +570,7 @@ def create_app(
     )
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=("http://localhost:5173", "http://127.0.0.1:5173"),
+        allow_origins=allowed_origins(os.getenv("CHA_BAGAN_CORS_ORIGINS")),
         allow_credentials=False,
         allow_methods=("GET", "POST", "PATCH", "PUT"),
         allow_headers=("Authorization", "Content-Type", "Idempotency-Key", "If-Match"),
@@ -632,7 +647,9 @@ def create_app(
             ev_tuple: tuple[EventEnvelope, ...],
         ):
             revs = telemetry_dict.get("config_revisions") or ()
-            rev = revs[0] if revs and isinstance(revs[0], dict) else None
+            dated_revs = [item for item in revs if isinstance(item, dict)
+                          and item.get("object_name") and item.get("committed_at")]
+            rev = max(dated_revs, key=lambda item: item["committed_at"], default=None)
             if rev is None or not ev_tuple:
                 return None
             cmd = CommandRequest(
@@ -640,7 +657,9 @@ def create_app(
                 incident_id=inc_id,
                 run_id=run_obj.id,
                 payload={
-                    "target": rev.get("object_name") or rev.get("target"),
+                    "target": (f"{rev['object_kind']}/{rev['object_name']}"
+                               if rev.get("object_kind") and rev.get("object_name")
+                               else rev.get("object_name") or rev.get("target")),
                     "target_revision": rev.get("commit_sha") or rev.get("revision"),
                     "evidence_refs": list(ev_tuple[0].evidence_refs[:1]),
                 },
@@ -724,7 +743,9 @@ def create_app(
         run_snapshot: SafetySnapshot | None = None
         if components.plan_recovery is not None:
             revs = fixture.get("config_revisions") or ()
-            rev = revs[0] if revs and isinstance(revs[0], dict) else None
+            dated_revs = [item for item in revs if isinstance(item, dict)
+                          and item.get("object_name") and item.get("committed_at")]
+            rev = max(dated_revs, key=lambda item: item["committed_at"], default=None)
             ev_tuple = store.read(incident_id)
             if rev is not None and ev_tuple:
                 cmd = CommandRequest(
@@ -732,7 +753,9 @@ def create_app(
                     incident_id=incident_id,
                     run_id=persisted.id,
                     payload={
-                        "target": rev.get("object_name") or rev.get("target"),
+                    "target": (f"{rev['object_kind']}/{rev['object_name']}"
+                               if rev.get("object_kind") and rev.get("object_name")
+                               else rev.get("object_name") or rev.get("target")),
                         "target_revision": rev.get("commit_sha") or rev.get("revision"),
                         "evidence_refs": list(ev_tuple[0].evidence_refs[:1]),
                     },
@@ -784,7 +807,16 @@ def create_app(
         view = store.load_projection(incident_id)
         if view is None:
             raise HTTPException(404, "Incident not found")
-        return jsonable_encoder(visible_view(view, request))
+        visible = visible_view(view, request)
+        graph = None
+        try:
+            require_scope(trusted_actor(request), view.scope)
+            graph = next((event.payload["dependency_graph"] for event in reversed(store.read(incident_id))
+                          if event.event_type is EventType.EVIDENCE_LINKED
+                          and isinstance(event.payload.get("dependency_graph"), dict)), None)
+        except HTTPException:
+            pass
+        return {**jsonable_encoder(visible), "dependency_graph": graph}
 
     @app.get("/api/v1/history/{entity_id}")
     def history(entity_id: str, request: Request, store: Store):
@@ -798,6 +830,30 @@ def create_app(
         if not events:
             raise HTTPException(404, "History not found")
         return {"items": jsonable_encoder(events), "next_cursor": None}
+
+    @app.get("/api/v1/incidents/{incident_id}/slo")
+    def incident_slo(incident_id: str, request: Request, store: Store):
+        actor = trusted_actor(request)
+        events = store.read(incident_id)
+        if not events:
+            raise HTTPException(404, "Incident not found")
+        view = store.load_projection(incident_id)
+        if view is None:
+            raise HTTPException(404, "Incident not found")
+        require_scope(actor, view.scope)
+        sli = latest_sli_summary(events)
+        gaps = tuple(dict.fromkeys(
+            gap for event in events if event.payload.get("stage") in ("observe", "correlate")
+            for gap in event.payload.get("gaps", ()) if isinstance(gap, str)
+        ))
+        return {
+            "incident_id": incident_id,
+            "run_id": events[0].run_id,
+            "status": ("measured" if sli and sli.get("quality") == "measured" else
+                       "insufficient_data" if sli else "unavailable"),
+            "sli": sli,
+            "gaps": gaps if sli is not None else tuple(dict.fromkeys((*gaps, "SLI_UNAVAILABLE"))),
+        }
 
     @app.get("/api/v1/incidents/{incident_id}/trajectory")
     def trajectory(incident_id: str, store: Store):
@@ -915,13 +971,14 @@ def create_app(
         )
 
     @app.get("/api/v1/incidents/{incident_id}/recommendations")
-    def get_incident_recommendations(incident_id: str, store: Store):
+    def get_incident_recommendations(incident_id: str, request: Request, store: Store):
         events = store.read(incident_id)
         if not events:
             raise HTTPException(404, "Incident not found")
         view = store.load_projection(incident_id)
         if view is None:
             raise HTTPException(404, "Incident not found")
+        require_scope(trusted_actor(request), view.scope)
         run = run_from_event(events[0])
         payload, source_hash, provenance, _ = _resolve_run_payload(run, events[0])
         if source_hash != run.source_hash:
@@ -963,21 +1020,11 @@ def create_app(
                 cmd, preview_actor, run, events, payload, autonomy, kill_state,
             )
             if snapshot is None:
-                snapshot = SafetySnapshot(
-                    incident_id=incident_id,
-                    incident_version=events[-1].stream_version,
-                    target=action.target,
-                    target_revision=str(rev_sha or "unknown"),
-                    controller_state=None,
-                    sync_window=None,
-                    human_change=None,
-                    autonomy_level=autonomy,
-                    kill_switch_active=kill_active,
-                    approval_refs=(),
-                    recent_actions=0,
-                    max_actions_per_hour=3,
-                    evidence_refs=action.evidence_refs,
-                )
+                raise HTTPException(409, {
+                    "error": ErrorCode.SOURCE_UNAVAILABLE.value,
+                    "message": "Authoritative safety snapshot unavailable",
+                    "detail": "Cannot evaluate recommendation guards without matched source evidence",
+                })
             trace = evaluate_guards(action, snapshot, slo_policy)
             items.append(
                 format_recommendation_item(
@@ -998,13 +1045,14 @@ def create_app(
         })
 
     @app.get("/api/v1/incidents/{incident_id}/analytics")
-    def get_incident_analytics(incident_id: str, store: Store):
+    def get_incident_analytics(incident_id: str, request: Request, store: Store):
         events = store.read(incident_id)
         if not events:
             raise HTTPException(404, "Incident not found")
         view = store.load_projection(incident_id)
         if view is None:
             raise HTTPException(404, "Incident not found")
+        require_scope(trusted_actor(request), view.scope)
         run = run_from_event(events[0])
         payload, source_hash, provenance, _ = _resolve_run_payload(run, events[0])
         if source_hash != run.source_hash:
@@ -1047,6 +1095,8 @@ def create_app(
         if not isinstance(actor, Actor) or actor.subject not in trusted_subjects:
             actor = (identities.authenticate(request.headers.get("Authorization"))
                      if identities is not None else None)
+        if actor is None:
+            actor = demo.authenticate(request)
         if not isinstance(actor, Actor):
             raise HTTPException(403, {"error": ErrorCode.FORBIDDEN.value,
                                       "message": "Trusted actor required",
@@ -1060,12 +1110,12 @@ def create_app(
             raise HTTPException(403, "Actor is not authorized for this incident scope")
 
     def visible_view(view, request: Request):
-        if view is None or view.attribution is None or view.attribution.correction_ref is None:
+        if view is None or (view.attribution is None and not view.plans):
             return view
         try:
             require_scope(trusted_actor(request), view.scope)
         except HTTPException:
-            return replace(view, attribution=None)
+            return replace(view, attribution=None, plans=())
         return view
 
     @app.post(
@@ -1075,6 +1125,19 @@ def create_app(
     )
     def session(request: Request) -> Actor:
         return trusted_actor(request)
+
+    @app.post("/api/v1/session/demo")
+    def create_demo_session(body: DemoSessionRequest, request: Request, response: Response) -> Actor:
+        actor, token = demo.create(request, body.role)
+        response.set_cookie(COOKIE, token, max_age=900, httponly=True, secure=True,
+                            samesite="lax", path="/api/v1")
+        return actor
+
+    @app.delete("/api/v1/session/demo", status_code=204)
+    def revoke_demo_session(request: Request, response: Response) -> None:
+        demo.revoke(request)
+        response.delete_cookie(COOKIE, path="/api/v1", secure=True, httponly=True,
+                               samesite="lax")
 
     def _handle_review_correction(
         incident_id: str,

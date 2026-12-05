@@ -87,8 +87,14 @@ def build_safety_snapshot(
                       for ref in (*event.evidence_refs, *(event.payload.get("evidence_refs") or ())) }
     if not target or not revision or not refs or not set(refs) <= persisted_refs:
         return None
+    def matches_target(item: dict[str, Any]) -> bool:
+        name = item.get("object_name")
+        kind = item.get("object_kind")
+        return name == target or (isinstance(kind, str) and isinstance(name, str)
+                                  and f"{kind}/{name}" == target)
+
     candidates = [item for item in fixture.get("config_revisions", ())
-                  if item.get("object_name") == target and item.get("commit_sha") == revision]
+                  if matches_target(item) and item.get("commit_sha") == revision]
     if not candidates:
         return None
     try:
@@ -99,7 +105,7 @@ def build_safety_snapshot(
     if observed > as_of:
         return None
     latest_for_target = [item for item in fixture.get("config_revisions", ())
-                         if item.get("object_name") == target
+                         if matches_target(item)
                          and item.get("committed_at") and
                          datetime.fromisoformat(item["committed_at"]) <= as_of]
     if not latest_for_target or max(item["committed_at"] for item in latest_for_target) != max(
