@@ -1,7 +1,8 @@
 import type { ReactNode } from "react";
+import { Leaf } from "lucide-react";
 import { StatusBadge } from "./StatusStates.tsx";
 
-export type NavSection = "desk" | "scenarios" | "review" | "platform";
+export type NavSection = "desk" | "scenarios" | "review" | "platform" | "architecture";
 
 export interface NavItem {
   id: NavSection;
@@ -40,6 +41,7 @@ export function Layout({
     <div className="app-shell">
       <header className="topbar">
         <div className="topbar-brand">
+          <span className="brand-mark" aria-hidden="true"><Leaf size={17} strokeWidth={1.75} /></span>
           <span>Cha-Bagan Incident Desk</span>
           <span className="topbar-brand-subtitle">Kolapata Pay Ops AI</span>
         </div>
