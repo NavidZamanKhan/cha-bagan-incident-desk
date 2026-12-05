@@ -54,6 +54,7 @@ class BearerIdentities:
             subjects.add(subject)
             grants[subject] = frozenset(values)
         self._identities = identities
+        self._subjects = {actor.subject: actor for actor in identities.values()}
         self.subjects = frozenset(subjects)
         self._grants = grants
 
@@ -65,6 +66,9 @@ class BearerIdentities:
         if actor.role is ActorRole.MESH_OWNER:
             return bool(scope.cluster and scope.cluster in self._grants.get(actor.subject, ()))
         return False
+
+    def seeded_actor(self, subject: str) -> Actor | None:
+        return self._subjects.get(subject)
 
     def authenticate(self, authorization: str | None) -> Actor | None:
         if not authorization or not authorization.startswith("Bearer "):

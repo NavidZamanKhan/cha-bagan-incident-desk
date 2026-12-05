@@ -394,8 +394,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--max-cycles", type=int, default=None)
     args = parser.parse_args(argv)
 
-    if "CHA_BAGAN_PG_PASSWORD_FILE" not in os.environ:
-        print("PostgreSQL worker requires CHA_BAGAN_PG_PASSWORD_FILE", file=sys.stderr)
+    if not (os.getenv("CHA_BAGAN_PG_PASSWORD_FILE") or os.getenv("CHA_BAGAN_PG_DSN")):
+        print("PostgreSQL worker requires CHA_BAGAN_PG_DSN or password file", file=sys.stderr)
         return 2
     if not args.provider_db:
         print("Simulated worker requires --provider-db or CHA_BAGAN_SIM_PROVIDER_DB",

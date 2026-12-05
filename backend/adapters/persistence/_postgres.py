@@ -9,6 +9,7 @@ from typing import Any
 from uuid import uuid4
 
 import psycopg
+from psycopg.conninfo import conninfo_to_dict
 from psycopg.types.json import Jsonb
 
 from backend.contracts import (
@@ -41,6 +42,14 @@ class _StaleVersion(Exception):
 
 
 def _connect() -> psycopg.Connection:
+    dsn = os.getenv("CHA_BAGAN_PG_DSN")
+    if dsn:
+        if os.getenv("CHA_BAGAN_PG_PASSWORD_FILE"):
+            raise ValueError("Choose PostgreSQL DSN or password file, not both")
+        options = conninfo_to_dict(dsn)
+        if options.get("sslmode") not in ("require", "verify-ca", "verify-full"):
+            raise ValueError("CHA_BAGAN_PG_DSN must require TLS")
+        return psycopg.connect(dsn, connect_timeout=5)
     password_path = Path(os.environ["CHA_BAGAN_PG_PASSWORD_FILE"])
     return psycopg.connect(
         host=os.getenv("CHA_BAGAN_PG_HOST", "127.0.0.1"),
