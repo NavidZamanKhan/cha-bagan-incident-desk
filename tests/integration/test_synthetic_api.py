@@ -397,9 +397,13 @@ def test_g1_full_generated_incident_lifecycle_with_attribute_and_plan_recovery_s
     assert plan_prop["payload"]["provisional_proposal"] is True
     assert plan_prop["payload"]["human_approved"] is False
     assert plan_prop["payload"]["external_execution"] is False
-    assert plan_prop["payload"]["plan"]["proposer"] == "domain:recovery-planner"
+    assert plan_prop["payload"]["plan"]["proposer"] == "domain.plan_recovery"
     assert plan_prop["payload"]["plan"]["approval_state"] == "pending"
-    action = plan_prop["payload"]["actions"][0]
+    action = next(
+        a for a in plan_prop["payload"]["actions"]
+        if a["operation"] == "open_revert_pr"
+    )
+    target_rev = action["args"]["changes"][0]["change_ref"]
     assert action["guards"] is not None
     ver = client.get(f"/api/v1/incidents/{inc_id}").json()["version"]
 
@@ -427,7 +431,7 @@ def test_g1_full_generated_incident_lifecycle_with_attribute_and_plan_recovery_s
             "target": action["target"],
             "operation": action["operation"],
             "args": action["args"],
-            "target_revision": action["args"]["target_revision"],
+            "target_revision": target_rev,
             "policy_version": "contract-v0.1",
             "evidence_refs": action["evidence_refs"],
         },
@@ -448,8 +452,8 @@ def test_g1_full_generated_incident_lifecycle_with_attribute_and_plan_recovery_s
             "target": action["target"],
             "sync_observation": {
                 "target": action["target"],
-                "desired_sha": action["args"]["target_revision"],
-                "applied_sha": action["args"]["target_revision"],
+                "desired_sha": target_rev,
+                "applied_sha": target_rev,
                 "synced": True,
                 "observed_at": post_windows[-1][1],
             },
