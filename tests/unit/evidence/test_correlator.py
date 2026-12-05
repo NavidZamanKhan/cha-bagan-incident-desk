@@ -23,6 +23,9 @@ from backend.contracts.enums import (
     ChangeSource,
     DataQuality,
     EvidenceKind,
+    GraphEdgeBasis,
+    GraphEdgeRelation,
+    GraphNodeKind,
     JoinMethod,
 )
 from backend.contracts.models import (
@@ -1518,11 +1521,47 @@ class TestScenarioAEndToEnd:
 
         bundle = correlate(anomaly, queries, ctx)
 
-        # Valid bundle & empty DependencyGraph
+        # Valid bundle & constructed DependencyGraph
         assert validate_evidence_bundle(bundle) == []
-        assert bundle.graph == DependencyGraph()
         assert bundle.contradictions == ()
         assert bundle.affected_routes == ("/v1/payments/charge",)
+        assert len(bundle.graph.nodes) > 0
+        assert len(bundle.graph.edges) > 0
+
+        evidence_ids = {r.id for r in bundle.evidence}
+        nodes_by_id = {n.id: n for n in bundle.graph.nodes}
+        service_nodes = {
+            n.entity_ref: n for n in bundle.graph.nodes if n.kind == GraphNodeKind.SERVICE
+        }
+        assert {"gateway-edge", "payments-api", "ledger-service"}.issubset(service_nodes)
+        assert service_nodes["ledger-service"].namespace == "payments"
+        assert "nonexistent-service" not in service_nodes
+
+        observed_calls = {
+            (nodes_by_id[e.source_id].entity_ref, nodes_by_id[e.target_id].entity_ref)
+            for e in bundle.graph.edges
+            if e.relation == GraphEdgeRelation.CALLS and e.basis == GraphEdgeBasis.OBSERVED
+        }
+        assert ("gateway-edge", "payments-api") in observed_calls
+        assert ("payments-api", "ledger-service") in observed_calls
+
+        observed_routes = {
+            (nodes_by_id[e.source_id].entity_ref, nodes_by_id[e.target_id].entity_ref)
+            for e in bundle.graph.edges
+            if e.relation == GraphEdgeRelation.ROUTES_TO and e.basis == GraphEdgeBasis.OBSERVED
+        }
+        assert ("/v1/payments/charge", "payments-api") in observed_routes
+
+        declared_config = {
+            (nodes_by_id[e.source_id].kind, nodes_by_id[e.target_id].entity_ref)
+            for e in bundle.graph.edges
+            if e.relation == GraphEdgeRelation.CONFIGURES and e.basis == GraphEdgeBasis.DECLARED
+        }
+        assert (GraphNodeKind.CONFIGURATION, "ledger-service") in declared_config
+
+        for edge in bundle.graph.edges:
+            assert edge.evidence_refs
+            assert set(edge.evidence_refs).issubset(evidence_ids)
 
         # All 8 metrics (MET-A1..A8)
         metric_refs = [r for r in bundle.evidence if r.kind == EvidenceKind.METRIC]
@@ -2320,3 +2359,412 @@ class TestRemediationRegressions:
         assert any(r.kind == EvidenceKind.METRIC for r in bundle_mixed.evidence)
         assert any(g.code == "BACKEND_TIMEOUT" for g in bundle_mixed.missing)
         assert not any(g.code == "METRIC_NOT_FOUND" for g in bundle_mixed.missing)
+
+
+class TestHardeningAndGraphIntegration:
+    def test_dependency_graph_populated_and_deterministic(self) -> None:
+        from backend.intelligence.evidence.correlator import correlate
+
+        win = _window()
+        queries = Queries(
+            metrics=FakeMetricsQuery(
+                default_range=Result.ok(
+                    SeriesSet(
+                        series=(
+                            MetricSeries(
+                                name="up",
+                                labels={"service": "payments-api", "env": "prod"},
+                                points=(MetricPoint(timestamp="2026-12-02T20:02:00Z", value=1.0),),
+                                series_type="gauge",
+                                source_grain_s=60,
+                            ),
+                        ),
+                        window=win,
+                        quality=DataQuality.MEASURED,
+                    )
+                )
+            ),
+            logs=FakeLogQuery(
+                pages_by_service={
+                    "payments-api": {
+                        None: Result.ok(
+                            Page(
+                                items=(
+                                    LogRecord(
+                                        id="log-graph-1",
+                                        run_id="run-a-1",
+                                        source_ref="fixture:log:1",
+                                        observed_at="2026-12-02T20:02:00Z",
+                                        severity="ERROR",
+                                        body="upstream reset",
+                                        attributes={"service": "payments-api", "env": "prod"},
+                                        trace_id="tr-graph-1",
+                                    ),
+                                ),
+                                next_cursor=None,
+                            )
+                        )
+                    }
+                }
+            ),
+            traces=FakeTraceQuery(
+                graphs={
+                    "tr-graph-1": Result.ok(
+                        TraceGraph(
+                            trace_id="tr-graph-1",
+                            spans=(
+                                SpanRecord(
+                                    trace_id="tr-graph-1",
+                                    span_id="sp-1",
+                                    parent_span_id=None,
+                                    kind="SERVER",
+                                    service="payments-api",
+                                    start_time="2026-12-02T20:02:00Z",
+                                    duration_ms=12.0,
+                                    status_code="ERROR",
+                                    attributes={"env": "prod", "http.route": "/v1/pay"},
+                                ),
+                                SpanRecord(
+                                    trace_id="tr-graph-1",
+                                    span_id="sp-2",
+                                    parent_span_id="sp-1",
+                                    kind="CLIENT",
+                                    service="payments-api",
+                                    start_time="2026-12-02T20:02:01Z",
+                                    duration_ms=5.0,
+                                    status_code="OK",
+                                    attributes={"env": "prod", "peer.service": "ledger-service"},
+                                ),
+                            ),
+                        )
+                    )
+                }
+            ),
+            changes=FakeChangeEvent(),
+        )
+        b1 = correlate(_anomaly(window=win), queries, _context())
+        b2 = correlate(_anomaly(window=win), queries, _context())
+        assert b1 == b2
+        assert validate_evidence_bundle(b1) == []
+        assert len(b1.graph.nodes) >= 3
+        assert len(b1.graph.edges) >= 2
+
+        # Validation-failure early return still yields empty DependencyGraph
+        bad_ctx = _context(run_id="other-run")
+        b_err = correlate(_anomaly(window=win), queries, bad_ctx)
+        assert b_err.graph == DependencyGraph()
+
+    def test_nb4_confirmed_empty_exemplar_trace_not_found_preserved_when_search_incomplete(
+        self,
+    ) -> None:
+        from backend.intelligence.evidence.correlator import correlate
+
+        win = _window()
+        metric_name = "http_requests_total"
+        series = MetricSeries(
+            name=metric_name,
+            labels={"service": "payments-api", "env": "prod"},
+            points=(MetricPoint(timestamp="2026-12-02T20:02:00Z", value=5.0),),
+            series_type="counter",
+            source_grain_s=60,
+        )
+        queries = Queries(
+            metrics=FakeMetricsQuery(
+                range_responses={
+                    metric_name: Result.ok(
+                        SeriesSet(series=(series,), window=win, quality=DataQuality.MEASURED)
+                    )
+                },
+                exemplar_responses={
+                    metric_name: Result.ok(
+                        ExemplarSet(
+                            exemplars=(
+                                Exemplar(
+                                    timestamp="2026-12-02T20:02:00Z",
+                                    value=5.0,
+                                    trace_id="tr-empty-ex",
+                                    labels={"service": "payments-api", "env": "prod"},
+                                ),
+                            ),
+                            window=win,
+                        )
+                    )
+                },
+            ),
+            logs=FakeLogQuery(),
+            traces=FakeTraceQuery(
+                default_search=Result.from_gap(
+                    Gap(
+                        code="TRACE_SEARCH_UNAVAILABLE",
+                        source="fixture:traces_port",
+                        retryable=True,
+                        detail="search backend down",
+                    )
+                ),
+                graphs={
+                    "tr-empty-ex": Result.ok(
+                        TraceGraph(trace_id="tr-empty-ex", spans=())
+                    )
+                },
+            ),
+            changes=FakeChangeEvent(),
+        )
+        bundle = correlate(
+            _anomaly(window=win),
+            queries,
+            _context(),
+            metric_names=(metric_name,),
+        )
+        assert validate_evidence_bundle(bundle) == []
+        metric_ref = next(r for r in bundle.evidence if r.kind == EvidenceKind.METRIC)
+        ex_not_found = [
+            g
+            for g in bundle.missing
+            if g.code == "TRACE_NOT_FOUND" and metric_ref.id in g.related_refs
+        ]
+        assert len(ex_not_found) == 1
+        assert "tr-empty-ex" in ex_not_found[0].detail
+
+    def test_nb7_quality_downgrade_does_not_upgrade_unavailable_or_projected(self) -> None:
+        from backend.intelligence.evidence.correlator import correlate
+
+        win = _window()
+        queries = Queries(
+            metrics=FakeMetricsQuery(
+                range_responses={
+                    "m_unavail": Result.ok(
+                        SeriesSet(
+                            series=(
+                                MetricSeries(
+                                    name="m_unavail",
+                                    labels={"service": "payments-api", "env": "prod"},
+                                    points=(MetricPoint(timestamp="2026-04-03T10:05:00Z", value=None),),
+                                    series_type="gauge",
+                                    source_grain_s=60,
+                                    coverage=0.5,
+                                ),
+                            ),
+                            window=win,
+                            quality=DataQuality.UNAVAILABLE,
+                        )
+                    ),
+                    "m_proj": Result.ok(
+                        SeriesSet(
+                            series=(
+                                MetricSeries(
+                                    name="m_proj",
+                                    labels={"service": "payments-api", "env": "prod"},
+                                    points=(MetricPoint(timestamp="2026-04-03T10:05:00Z", value=1.0),),
+                                    series_type="gauge",
+                                    source_grain_s=60,
+                                    coverage=0.5,
+                                ),
+                            ),
+                            window=win,
+                            quality=DataQuality.PROJECTED,
+                        )
+                    ),
+                    "m_meas": Result.ok(
+                        SeriesSet(
+                            series=(
+                                MetricSeries(
+                                    name="m_meas",
+                                    labels={"service": "payments-api", "env": "prod"},
+                                    points=(MetricPoint(timestamp="2026-04-03T10:05:00Z", value=None),),
+                                    series_type="gauge",
+                                    source_grain_s=60,
+                                ),
+                            ),
+                            window=win,
+                            quality=DataQuality.MEASURED,
+                        )
+                    ),
+                }
+            ),
+            logs=FakeLogQuery(),
+            traces=FakeTraceQuery(),
+            changes=FakeChangeEvent(),
+        )
+        bundle = correlate(
+            _anomaly(window=win),
+            queries,
+            _context(),
+            metric_names=("m_unavail", "m_proj", "m_meas"),
+        )
+        by_sel = {r.query_ref.selector: r for r in bundle.evidence if r.query_ref is not None}
+        assert by_sel["m_unavail"].quality == DataQuality.UNAVAILABLE
+        assert by_sel["m_proj"].quality == DataQuality.PROJECTED
+        assert by_sel["m_meas"].quality == DataQuality.PARTIAL
+
+    def test_nb12_metric_contradictions_respect_utc_offsets_grain_and_none_gaps(self) -> None:
+        from backend.intelligence.evidence.correlator import correlate
+
+        win = _window()
+
+        def _run_two_series(s1: MetricSeries, s2: MetricSeries, s3: MetricSeries | None = None):
+            series_tuple = (s1, s2) if s3 is None else (s1, s2, s3)
+            queries = Queries(
+                metrics=FakeMetricsQuery(
+                    range_responses={
+                        s1.name: Result.ok(
+                            SeriesSet(
+                                series=series_tuple,
+                                window=win,
+                                quality=DataQuality.MEASURED,
+                            )
+                        )
+                    }
+                ),
+                logs=FakeLogQuery(),
+                traces=FakeTraceQuery(),
+                changes=FakeChangeEvent(),
+            )
+            return correlate(
+                _anomaly(window=win),
+                queries,
+                _context(),
+                metric_names=(s1.name,),
+            )
+
+        # 1. Equal values at same instant in Z vs +06:00 -> NO contradiction
+        b_tz = _run_two_series(
+            MetricSeries(
+                name="req_rate",
+                labels={"service": "payments-api", "env": "prod"},
+                points=(MetricPoint(timestamp="2026-04-03T10:05:00Z", value=10.0),),
+                series_type="gauge",
+                source_grain_s=60,
+            ),
+            MetricSeries(
+                name="req_rate",
+                labels={"service": "payments-api", "env": "prod"},
+                points=(MetricPoint(timestamp="2026-04-03T16:05:00+06:00", value=10.0),),
+                series_type="gauge",
+                source_grain_s=60,
+            ),
+        )
+        assert b_tz.contradictions == ()
+
+        # 2. Different source_grain_s (60 vs 300 and None vs 60) -> NO contradiction, no sort TypeError
+        b_grain = _run_two_series(
+            MetricSeries(
+                name="req_rate",
+                labels={"service": "payments-api", "env": "prod"},
+                points=(MetricPoint(timestamp="2026-04-03T10:05:00Z", value=10.0),),
+                series_type="gauge",
+                source_grain_s=60,
+            ),
+            MetricSeries(
+                name="req_rate",
+                labels={"service": "payments-api", "env": "prod"},
+                points=(MetricPoint(timestamp="2026-04-03T10:05:00Z", value=12.0),),
+                series_type="gauge",
+                source_grain_s=300,
+            ),
+            MetricSeries(
+                name="req_rate",
+                labels={"service": "payments-api", "env": "prod"},
+                points=(MetricPoint(timestamp="2026-04-03T10:05:00Z", value=15.0),),
+                series_type="gauge",
+                source_grain_s=None,
+            ),
+        )
+        assert b_grain.contradictions == ()
+
+        # 3. Partial-None gaps vs populated point -> NO contradiction
+        b_partial = _run_two_series(
+            MetricSeries(
+                name="req_rate",
+                labels={"service": "payments-api", "env": "prod"},
+                points=(
+                    MetricPoint(timestamp="2026-04-03T10:05:00Z", value=10.0),
+                    MetricPoint(timestamp="2026-04-03T10:06:00Z", value=None),
+                ),
+                series_type="gauge",
+                source_grain_s=60,
+            ),
+            MetricSeries(
+                name="req_rate",
+                labels={"service": "payments-api", "env": "prod"},
+                points=(
+                    MetricPoint(timestamp="2026-04-03T10:05:00Z", value=10.0),
+                    MetricPoint(timestamp="2026-04-03T10:06:00Z", value=20.0),
+                ),
+                series_type="gauge",
+                source_grain_s=60,
+            ),
+        )
+        assert b_partial.contradictions == ()
+
+        # 4. True conflict at same normalized timestamp + all-None third series -> cites only conflicting pair
+        b_conflict = _run_two_series(
+            MetricSeries(
+                name="req_rate",
+                labels={"service": "payments-api", "env": "prod"},
+                points=(MetricPoint(timestamp="2026-04-03T10:05:00Z", value=10.0),),
+                series_type="gauge",
+                source_grain_s=60,
+            ),
+            MetricSeries(
+                name="req_rate",
+                labels={"service": "payments-api", "env": "prod"},
+                points=(MetricPoint(timestamp="2026-04-03T16:05:00+06:00", value=99.0),),
+                series_type="gauge",
+                source_grain_s=60,
+            ),
+            MetricSeries(
+                name="req_rate",
+                labels={"service": "payments-api", "env": "prod"},
+                points=(MetricPoint(timestamp="2026-04-03T10:05:00Z", value=None),),
+                series_type="gauge",
+                source_grain_s=60,
+            ),
+        )
+        assert len(b_conflict.contradictions) == 1
+        assert len(b_conflict.contradictions[0].evidence_refs) == 2
+        all_none_ref = next(
+            r.id for r in b_conflict.evidence if r.quality == DataQuality.PARTIAL
+        )
+        assert all_none_ref not in b_conflict.contradictions[0].evidence_refs
+
+    def test_nb13_gap_dedup_preserves_distinct_query_refs(self) -> None:
+        from backend.intelligence.evidence.correlator import correlate
+
+        win = _window()
+        identical_gap = Gap(
+            code="BACKEND_TIMEOUT",
+            source="fixture:metrics_port",
+            retryable=True,
+            detail="timeout",
+        )
+        queries = Queries(
+            metrics=FakeMetricsQuery(
+                range_responses={
+                    "metric_a": Result.from_gap(identical_gap),
+                    "metric_b": Result.from_gap(identical_gap),
+                }
+            ),
+            logs=FakeLogQuery(),
+            traces=FakeTraceQuery(),
+            changes=FakeChangeEvent(),
+        )
+        b1 = correlate(
+            _anomaly(window=win),
+            queries,
+            _context(),
+            metric_names=("metric_a", "metric_b"),
+        )
+        b2 = correlate(
+            _anomaly(window=win),
+            queries,
+            _context(),
+            metric_names=("metric_b", "metric_a"),
+        )
+        timeout_gaps_1 = [g for g in b1.missing if g.code == "BACKEND_TIMEOUT"]
+        timeout_gaps_2 = [g for g in b2.missing if g.code == "BACKEND_TIMEOUT"]
+        assert len(timeout_gaps_1) == 2
+        assert {g.query_ref.selector for g in timeout_gaps_1 if g.query_ref is not None} == {
+            "metric_a",
+            "metric_b",
+        }
+        assert timeout_gaps_1 == timeout_gaps_2
