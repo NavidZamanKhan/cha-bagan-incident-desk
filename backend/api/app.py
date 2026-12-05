@@ -971,13 +971,14 @@ def create_app(
         )
 
     @app.get("/api/v1/incidents/{incident_id}/recommendations")
-    def get_incident_recommendations(incident_id: str, store: Store):
+    def get_incident_recommendations(incident_id: str, request: Request, store: Store):
         events = store.read(incident_id)
         if not events:
             raise HTTPException(404, "Incident not found")
         view = store.load_projection(incident_id)
         if view is None:
             raise HTTPException(404, "Incident not found")
+        require_scope(trusted_actor(request), view.scope)
         run = run_from_event(events[0])
         payload, source_hash, provenance, _ = _resolve_run_payload(run, events[0])
         if source_hash != run.source_hash:
@@ -1019,21 +1020,11 @@ def create_app(
                 cmd, preview_actor, run, events, payload, autonomy, kill_state,
             )
             if snapshot is None:
-                snapshot = SafetySnapshot(
-                    incident_id=incident_id,
-                    incident_version=events[-1].stream_version,
-                    target=action.target,
-                    target_revision=str(rev_sha or "unknown"),
-                    controller_state=None,
-                    sync_window=None,
-                    human_change=None,
-                    autonomy_level=autonomy,
-                    kill_switch_active=kill_active,
-                    approval_refs=(),
-                    recent_actions=0,
-                    max_actions_per_hour=3,
-                    evidence_refs=action.evidence_refs,
-                )
+                raise HTTPException(409, {
+                    "error": ErrorCode.SOURCE_UNAVAILABLE.value,
+                    "message": "Authoritative safety snapshot unavailable",
+                    "detail": "Cannot evaluate recommendation guards without matched source evidence",
+                })
             trace = evaluate_guards(action, snapshot, slo_policy)
             items.append(
                 format_recommendation_item(
@@ -1054,13 +1045,14 @@ def create_app(
         })
 
     @app.get("/api/v1/incidents/{incident_id}/analytics")
-    def get_incident_analytics(incident_id: str, store: Store):
+    def get_incident_analytics(incident_id: str, request: Request, store: Store):
         events = store.read(incident_id)
         if not events:
             raise HTTPException(404, "Incident not found")
         view = store.load_projection(incident_id)
         if view is None:
             raise HTTPException(404, "Incident not found")
+        require_scope(trusted_actor(request), view.scope)
         run = run_from_event(events[0])
         payload, source_hash, provenance, _ = _resolve_run_payload(run, events[0])
         if source_hash != run.source_hash:

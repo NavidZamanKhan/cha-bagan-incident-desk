@@ -4,6 +4,8 @@
 
 No Render service, PostgreSQL instance, Vercel origin, or live proxy URL has been verified for this branch. These instructions describe deployment readiness, not a completed deployment.
 
+As checked on 2026-12-05, the repository has no Render blueprint, Vercel project link, Vercel routing config, or production server-side proxy implementation. `frontend/vite.config.ts` only proxies local development requests. Before enabling the isolated demo, provision the separate services and database, verify their exact URLs and TLS connection, and implement the same-origin production proxy contract below with the frontend owner. GitHub deployment and environment records did not identify a deployed target at that check.
+
 ## Render configuration checklist
 
 - Set `CHA_BAGAN_DEPLOYMENT_MODE=render` for a normal Render API, or `isolated-demo` for a separate demo API and database. Render's own `RENDER=true` also forces PostgreSQL mode. Do not set `CHA_BAGAN_STORE_BACKEND=memory`.

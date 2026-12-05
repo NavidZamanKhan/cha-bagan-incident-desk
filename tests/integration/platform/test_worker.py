@@ -136,7 +136,8 @@ def test_concurrent_workers_idempotency_and_non_invalidating_progress(tmp_path: 
     store = PostgresAuditStore(project_incident)
     ledger = PostgresAuthorization()
     provider = PersistentSimulatedRemediation(tmp_path / "concurrent.db")
-    payload = {"target": "ledger", "plan_version": 1, "evidence_refs": ["MET-A1"]}
+    payload = {"target": "ledger", "target_revision": "sim-rev-1", "plan_version": 1,
+               "evidence_refs": ["MET-A1"]}
     incidents, keys, workers = [], [], [f"cw-{i}-{uuid4().hex[:6]}" for i in range(4)]
     try:
         inc_id, run_id, intake_key, ver = _setup_approved_incident(store, ledger, lead, payload)
@@ -164,6 +165,18 @@ def test_concurrent_workers_idempotency_and_non_invalidating_progress(tmp_path: 
         assert results.count("applied") == 2
         assert provider.execution_count(eff1) == 1
         assert provider.execution_count(eff2) == 1
+        executed = [event for event in store.read(inc_id)
+                    if event.event_type is EventType.ACTION_EXECUTED]
+        assert len(executed) == 2
+        for event in executed:
+            receipt = event.payload["receipt"]
+            assert receipt["effect_key"] == event.payload["effect_key"]
+            assert receipt["target"] == event.payload["target"] == "ledger"
+            assert receipt["provider_ref"] == event.payload["provider_ref"]
+            assert receipt["applied_at"] == event.payload["applied_at"]
+            assert event.payload["requested_target_revision"] == "sim-rev-1"
+            assert event.payload["simulated"] is True
+            assert event.payload["external_execution"] is False
 
         # Internal worker action_executed events must NOT invalidate the still-valid approval!
         latest_ver = store.load_projection(inc_id).version

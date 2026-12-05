@@ -180,7 +180,8 @@ def test_synthetic_api_auth_validation_idempotency_and_pipeline(tmp_path: Path, 
     assert "ATTRIBUTOR_UNAVAILABLE" in " ".join(brief_json["uncertainty"]) or brief_json["cause"]
 
     # G5 Read-Only Recommendations (separates advisory eligibility from execution authorization)
-    rec_res = client.get(f"/api/v1/incidents/{inc_id}/recommendations")
+    assert client.get(f"/api/v1/incidents/{inc_id}/recommendations").status_code == 403
+    rec_res = client.get(f"/api/v1/incidents/{inc_id}/recommendations", headers=headers)
     assert rec_res.status_code == 200
     rec_json = rec_res.json()
     assert rec_json["real_remediation_enabled"] is False
@@ -190,8 +191,16 @@ def test_synthetic_api_auth_validation_idempotency_and_pipeline(tmp_path: Path, 
     assert first_rec["real_remediation_enabled"] is False
     assert "REAL_REMEDIATION_DISABLED" in first_rec["execution_blockers"]
 
+    # Missing matched source evidence must hold the read-only preview as unavailable.
+    with monkeypatch.context() as patch:
+        patch.setattr("backend.api.app.build_safety_snapshot", lambda *args, **kwargs: None)
+        held_rec = client.get(f"/api/v1/incidents/{inc_id}/recommendations", headers=headers)
+    assert held_rec.status_code == 409
+    assert held_rec.json()["error"] == "SOURCE_UNAVAILABLE"
+
     # G6 Read-Only Measured Analytics & Topology
-    ana_res = client.get(f"/api/v1/incidents/{inc_id}/analytics")
+    assert client.get(f"/api/v1/incidents/{inc_id}/analytics").status_code == 403
+    ana_res = client.get(f"/api/v1/incidents/{inc_id}/analytics", headers=headers)
     assert ana_res.status_code == 200
     ana_json = ana_res.json()
     assert ana_json["provenance"] == "synthetic_generated"
