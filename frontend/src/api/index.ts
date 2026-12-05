@@ -23,9 +23,10 @@ export function resolveDefaultApiMode(envValue?: string): DataSourceMode {
 export function createDeskApiClient(
   mode: DataSourceMode,
   httpOptions: HttpClientOptions = {},
+  mockOptions: { includeGenerated?: boolean } = {},
 ): DeskApiClient {
   if (mode === "live") {
     return new HttpDeskApiClient(httpOptions);
   }
-  return new MockDeskApiClient();
+  return new MockDeskApiClient(mockOptions);
 }

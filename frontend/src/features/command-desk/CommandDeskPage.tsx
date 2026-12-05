@@ -11,7 +11,7 @@ import { TrajectoryPanel } from "@/components/TrajectoryPanel.tsx";
 import { VerificationClosurePanel } from "@/components/VerificationClosurePanel.tsx";
 
 import { heroSentence, storySteps } from "./lib/story.ts";
-import { usePipeline } from "./hooks/useIncidentExtras.ts";
+import { useIncidentWithSli, usePipeline } from "./hooks/useIncidentExtras.ts";
 import { IncidentToolbar } from "./components/top/IncidentToolbar.tsx";
 import { IncidentHero } from "./components/top/IncidentHero.tsx";
 import { StoryProgress } from "./components/top/StoryProgress.tsx";
@@ -47,7 +47,8 @@ export function CommandDeskPage({
   focusIncidentId,
 }: CommandDeskPageProps) {
   const { state, refreshNow } = useIncidentDesk(client, mode, selectedIncidentId, onSelectIncident);
-  const incident = state.activeIncident;
+  // Live views keep the SLI in history; this attaches it so every section sees the real numbers.
+  const incident = useIncidentWithSli(client, state.activeIncident);
 
   const [controls, setControls] = useState<OpenControls>(null);
   const [evidenceRef, setEvidenceRef] = useState<string | null>(null);

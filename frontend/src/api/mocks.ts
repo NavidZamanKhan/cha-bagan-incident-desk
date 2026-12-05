@@ -40,6 +40,10 @@ import type {
   Verification,
 } from "./types.ts";
 import { isCanonicalErrorBody, validateIncidentView, validateSliEvaluation } from "./validators.ts";
+import { GENERATED_SCENARIOS } from "./generatedMocks.ts";
+
+/** Scenarios A, B and F keep their hand-written cause, plan and refusal; the rest come from the real pipeline export. */
+const HANDWRITTEN_IDS = new Set(["A", "B", "F"]);
 
 // Validate imported approved JSON fixtures once at module load to guarantee contract alignment.
 const APPROVED_SCENARIO_A: IncidentView = validateIncidentView(scenarioAJson, "mock_scenario_a");
@@ -79,13 +83,18 @@ export class MockDeskApiClient implements DeskApiClient {
   private readonly histories: Map<string, EventEnvelope[]>;
   private readonly idempotencyLedger: Map<string, { payloadKey: string; outcome: Outcome }> =
     new Map();
+  private readonly includeGenerated: boolean;
   private killState: KillSwitchState = {
     kill_enabled: true,
     version: 1,
     store_mode: "mock-fixtures",
   };
 
-  constructor() {
+  /**
+   * includeGenerated: also load the real-pipeline export (C, D, E, G, H, plus measured SLI for A and F).
+   * Off by default so contract tests keep checking the approved hand-written fixtures verbatim.
+   */
+  constructor(options: { includeGenerated?: boolean } = {}) {
     this.incidents = new Map<string, IncidentView>([
       [APPROVED_SCENARIO_A.incident_id, clone(APPROVED_SCENARIO_A)],
       [APPROVED_SCENARIO_F.incident_id, clone(APPROVED_SCENARIO_F)],
@@ -264,6 +273,23 @@ export class MockDeskApiClient implements DeskApiClient {
         ],
       ],
     ]);
+
+    // Real pipeline output (tools/export_mock_scenarios.py).
+    this.includeGenerated = options.includeGenerated ?? false;
+    for (const gen of this.includeGenerated ? GENERATED_SCENARIOS : []) {
+      if (HANDWRITTEN_IDS.has(gen.id)) {
+        // Keep the hand-written story, but use the measured SLI and budget the backend computed.
+        const existing = Array.from(this.incidents.values()).find((inc) => inc.run_id && this.runs.get(inc.run_id)?.dataset_ref === gen.datasetRef);
+        if (existing && gen.sli) {
+          this.incidents.set(existing.incident_id, { ...existing, sli_summary: clone(gen.sli), budget: clone(gen.sli.budget ?? existing.budget) });
+        }
+        continue;
+      }
+      if (!gen.incident) continue;
+      this.incidents.set(gen.incident.incident_id, clone(gen.incident));
+      this.runs.set(gen.run.id, clone({ ...gen.run, incident_id: gen.incident.incident_id }));
+      this.histories.set(gen.incident.incident_id, clone(gen.history));
+    }
   }
 
   async getLivez(options?: RequestOptions): Promise<LivezResponse> {
@@ -314,7 +340,12 @@ export class MockDeskApiClient implements DeskApiClient {
           title: "Recent human emergency change (409 refusal)",
           dataset_ref: "corrected/scenario-F.compact.json",
         },
-      ],
+        ...(this.includeGenerated ? GENERATED_SCENARIOS : []).filter((g) => !HANDWRITTEN_IDS.has(g.id) && g.incident).map((g) => ({
+          id: g.id,
+          title: g.title,
+          dataset_ref: g.datasetRef,
+        })),
+      ].sort((a, b) => a.id.localeCompare(b.id)),
     };
   }
 
@@ -330,7 +361,7 @@ export class MockDeskApiClient implements DeskApiClient {
         status: 404,
         code: "UNKNOWN_ENTITY",
         message: "Mock scenario fixture not found.",
-        detail: `Approved mock mode ships Scenarios A, B, and F (requested ${req.dataset_ref}).`,
+        detail: `Mock mode has no recorded run for ${req.dataset_ref}.`,
       });
     }
     return clone({ ...match, replayed: true });
