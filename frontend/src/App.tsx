@@ -10,12 +10,13 @@ import {
 } from "./api/index.ts";
 import type { NavSection } from "./components/Layout.tsx";
 import { AppShell } from "./features/shell/AppShell.tsx";
+import { pathForSection, sectionFromPath } from "./features/shell/routes.ts";
 import { PlatformPage } from "./features/platform/PlatformPage.tsx";
 import { StateMessage } from "./features/command-desk/components/shared/StateMessage.tsx";
 import { ArchitecturePage } from "./features/architecture/ArchitecturePage.tsx";
 import { SessionPanel } from "./features/session/SessionPanel.tsx";
 import { SignInDialog } from "./features/session/SignInDialog.tsx";
-import { getBearerToken, signOut, type SessionActor } from "./api/session.ts";
+import { getBearerToken, restoreSession, signOut, type SessionActor } from "./api/session.ts";
 import { CommandDeskPage } from "./features/command-desk/CommandDeskPage.tsx";
 import { RunScenarioPage } from "./features/scenarios/RunScenarioPage.tsx";
 import { normalizeApiError } from "./state/deskStore.ts";
@@ -23,7 +24,18 @@ import { normalizeApiError } from "./state/deskStore.ts";
 const ReviewLearningPage = lazy(async () => ({ default: (await import("./features/review/ReviewPage.tsx")).ReviewPage }));
 
 export default function App() {
-  const [activeSection, setActiveSection] = useState<NavSection>("desk");
+  const [activeSection, setActiveSection] = useState<NavSection>(() => sectionFromPath(window.location.pathname));
+
+  // Keep the address bar in step with the page (refresh, back/forward and shared links work).
+  useEffect(() => {
+    const path = pathForSection(activeSection);
+    if (window.location.pathname !== path) window.history.pushState(null, "", path);
+  }, [activeSection]);
+  useEffect(() => {
+    const onPop = () => setActiveSection(sectionFromPath(window.location.pathname));
+    window.addEventListener("popstate", onPop);
+    return () => window.removeEventListener("popstate", onPop);
+  }, []);
   const [dataMode, setDataMode] = useState<DataSourceMode>(() =>
     resolveDefaultApiMode(import.meta.env.VITE_API_MODE),
   );
@@ -44,6 +56,16 @@ export default function App() {
 
   const activeRequestRef = useRef<AbortController | null>(null);
   const requestSeqRef = useRef<number>(0);
+
+  // Live mode: if a demo role cookie is still valid, show who is signed in after a reload.
+  useEffect(() => {
+    if (dataMode !== "live") return;
+    let cancelled = false;
+    void restoreSession(apiBaseUrl).then((actor) => {
+      if (!cancelled && actor) setSessionActor(actor);
+    });
+    return () => { cancelled = true; };
+  }, [dataMode, apiBaseUrl]);
 
   const client = useMemo(
     () =>
@@ -156,9 +178,10 @@ export default function App() {
           actor={sessionActor}
           onSignIn={() => setSignInOpen(true)}
           onSignOut={() => {
-            signOut();
-            setSessionActor(null);
-            void loadBootstrapState();
+            void signOut(apiBaseUrl).finally(() => {
+              setSessionActor(null);
+              void loadBootstrapState();
+            });
           }}
         />
       }
