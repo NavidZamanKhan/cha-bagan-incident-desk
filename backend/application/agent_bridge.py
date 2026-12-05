@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import importlib
 import json
+import os
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, replace
 from typing import Any
@@ -30,6 +31,7 @@ from backend.contracts import (
     CommandRequest,
     DataQuality,
     EventEnvelope,
+    EventType,
     ExemplarSet,
     FilterSpec,
     Gap,
@@ -327,10 +329,16 @@ class AgentRunnerOutput:
     stop_reason: str
     budget_used: dict[str, Any]
     proposal_refs: tuple[str, ...] = ()
+    reasoning_adapter: str = "rules"
+    reasoning_model: str = "deterministic-rules-v1"
+    fallback_used: bool = False
+    provider_failures: tuple[str, ...] = ()
+    causal_explanation: str = ""
+    recommended_actions: tuple[str, ...] = ()
 
 
 AgentRunnerFn = Callable[
-    [str, RunContext, Queries, PlatformIncidentCommand, Clock, AgentBudget, AutonomyLevel, bool],
+    ...,
     AgentRunnerOutput,
 ]
 
@@ -339,11 +347,18 @@ def build_observation_digest(
     incident_id: str,
     run_context: RunContext,
     events: tuple[EventEnvelope, ...],
+    *,
+    question: str | None = None,
+    focus: str | None = None,
 ) -> ObservationDigest:
     """Build an honest ObservationDigest solely from persisted events and evidence refs."""
     evidence: list[str] = []
     gaps: list[str] = []
     seen_ev: set[str] = set()
+    sli_fact: str | None = None
+    impact_fact: str | None = None
+    corr_fact: str | None = None
+
     for ev in events:
         if ev.run_id != run_context.run_id:
             continue
@@ -351,14 +366,41 @@ def build_observation_digest(
             if ref not in seen_ev:
                 seen_ev.add(ref)
                 evidence.append(ref)
+        if ev.event_type is EventType.INDICATOR_COMPUTED and not ev.payload.get("simulated"):
+            summary = ev.payload.get("summary") or {}
+            bad = summary.get("bad")
+            total = summary.get("total")
+            sli_dict = summary.get("sli") if isinstance(summary.get("sli"), dict) else {}
+            tiers = sli_dict.get("tiers") if isinstance(sli_dict.get("tiers"), list) else []
+            burn_txt = ""
+            if tiers and isinstance(tiers[0], dict) and tiers[0].get("burn_short") is not None:
+                burn_txt = f", burn_short={float(tiers[0]['burn_short']):.1f}x"
+            sli_fact = f"SLI bad={bad}/{total}{burn_txt}"
+        elif ev.event_type is EventType.SEVERITY_CHANGED:
+            sev = ev.payload.get("severity")
+            sev_reason = ev.payload.get("severity_reason")
+            if sev:
+                impact_fact = f"severity={sev} ({sev_reason or 'measured'})"
+        elif ev.event_type is EventType.EVIDENCE_LINKED and not ev.payload.get("simulated"):
+            summary = ev.payload.get("summary") or {}
+            ev_count = summary.get("evidence_count")
+            if ev_count is not None:
+                corr_fact = f"correlated_evidence={ev_count}"
+        for g in ev.payload.get("gaps") or ():
+            if isinstance(g, str) and g and g not in gaps:
+                gaps.append(g)
         reason = ev.payload.get("termination_reason") or ev.payload.get("reason")
         if isinstance(reason, str) and reason and reason not in gaps:
             gaps.append(reason)
-    if not gaps:
+    if not gaps and corr_fact is None:
         gaps.extend(("CORRELATE_UNAVAILABLE", "ATTRIBUTE_UNAVAILABLE"))
+    facts = [f for f in (sli_fact, impact_fact, corr_fact) if f]
+    fact_clause = "; ".join(facts) if facts else f"{len(evidence)} evidence refs persisted"
+    focus_clause = f" focus={focus};" if focus and focus != "all" else ""
+    question_clause = f" operator_question={question.strip()[:500]};" if question and question.strip() else ""
     summary = (
-        f"Provisional replay intake for {incident_id} "
-        f"({len(evidence)} evidence refs persisted; read-only investigation)."
+        f"Observation digest for {incident_id} "
+        f"(service={run_context.scope.service or 'unknown'}, {fact_clause};{focus_clause}{question_clause} read-only investigation)."
     )
     return ObservationDigest(
         run_id=run_context.run_id,
@@ -370,16 +412,48 @@ def build_observation_digest(
     )
 
 
+def _derive_recommendations(
+    trajectory: tuple[TrajectoryStep, ...],
+    stop_reason: str,
+    kill_switch_active: bool,
+) -> tuple[str, ...]:
+    if kill_switch_active:
+        return (
+            "Global kill switch (L0) is active: review read-only evidence before lifting L0 via an authorized lead.",
+        )
+    recs: list[str] = []
+    for step in trajectory:
+        if step.tool_name == "ask_operator" and isinstance(step.arguments, dict):
+            q = step.arguments.get("question")
+            if isinstance(q, str) and q.strip() and q.strip() not in recs:
+                recs.append(q.strip())
+    if not recs:
+        if stop_reason == "completed":
+            recs.append(
+                "Review collected metrics, logs, traces, and config changes; obtain human approval before any remediation."
+            )
+        else:
+            recs.append(
+                f"Investigation ended ({stop_reason}); escalate for operator evidence review."
+            )
+    return tuple(recs)
+
+
 def build_deterministic_agent_runner(
     config_override: Mapping[str, Any] | None = None,
+    *,
+    reasoning_factory: Callable[[], Any] | None = None,
 ) -> AgentRunnerFn | None:
-    """Wire Navid's A1-A4 AgentLoop + RulesReasoningAdapter when present; fail closed otherwise."""
+    """Wire Navid's A1-A4 AgentLoop + Rules or configured LLMReasoningAdapter; fail closed otherwise."""
     try:
         agent_mod = importlib.import_module("backend.intelligence.agent")
         loop_mod = importlib.import_module("backend.intelligence.agent.loop")
         rules_mod = importlib.import_module("backend.adapters.reasoning.rules_adapter")
+        llm_mod = importlib.import_module("backend.adapters.reasoning.llm_adapter")
         agent_loop_cls = loop_mod.AgentLoop
         rules_adapter_cls = rules_mod.RulesReasoningAdapter
+        llm_adapter_cls = llm_mod.LLMReasoningAdapter
+        llm_config_cls = llm_mod.LlmAdapterConfig
         deps_cls = agent_mod.AgentDependencies
         registry_cls = agent_mod.ToolRegistry
         runtime_ctx_cls = agent_mod.ToolRuntimeContext
@@ -399,6 +473,27 @@ def build_deterministic_agent_runner(
     if config_override is not None:
         base_cfg_map = dict(config_override)
 
+    def _build_reasoning() -> tuple[Any, str, str]:
+        if reasoning_factory is not None:
+            adapter = reasoning_factory()
+            name = getattr(adapter, "last_adapter_used", type(adapter).__name__)
+            model = getattr(getattr(adapter, "_config", None), "model", "") or "custom"
+            return adapter, str(name), str(model)
+
+        mode_env = os.getenv("CHA_BAGAN_REASONING_ADAPTER", "").strip().lower()
+        llm_model = os.getenv("LLM_MODEL", "").strip()
+        use_llm = (mode_env == "llm") or (
+            mode_env != "rules" and bool(llm_model) and llm_model != "CHANGE_ME"
+        )
+        if use_llm:
+            fallback_mode = os.getenv("LLM_FALLBACK_MODE", "rules").strip().lower()
+            if fallback_mode not in ("rules", "escalate"):
+                fallback_mode = "rules"
+            llm_cfg = llm_config_cls.from_env(fallback_mode=fallback_mode)
+            adapter = llm_adapter_cls(llm_cfg)
+            return adapter, f"llm:{llm_cfg.provider}", llm_cfg.model or "unconfigured"
+        return rules_adapter_cls(), rules_mod.RULES_ADAPTER_NAME, rules_mod.RULES_MODEL_NAME
+
     def _run(
         incident_id: str,
         run_context: RunContext,
@@ -408,6 +503,9 @@ def build_deterministic_agent_runner(
         budget: AgentBudget,
         autonomy_level: AutonomyLevel,
         kill_switch_active: bool,
+        *,
+        question: str | None = None,
+        focus: str | None = None,
     ) -> AgentRunnerOutput:
         cfg_map = {
             **base_cfg_map,
@@ -430,11 +528,17 @@ def build_deterministic_agent_runner(
             agent_actor=agent_actor,
         )
         registry = registry_cls(config, deps)
-        reasoning = rules_adapter_cls()
+        reasoning, default_adapter_name, default_model_name = _build_reasoning()
         loop = agent_loop_cls(config, reasoning, registry, phys_clock)
 
         events = cmd_service.store.read(incident_id)
-        obs = build_observation_digest(incident_id, run_context, events)
+        obs = build_observation_digest(
+            incident_id,
+            run_context,
+            events,
+            question=question,
+            focus=focus,
+        )
         current_ver = events[-1].stream_version if events else None
 
         def _refresh_runtime():
@@ -462,9 +566,22 @@ def build_deterministic_agent_runner(
             if (step.tool_name in ("propose_attribution", "propose_plan", "ask_operator")
                 and step.result_ref and step.error is None)
         )
+        failures_raw = getattr(reasoning, "failures", ()) or ()
+        failure_codes = tuple(
+            f"{getattr(f, 'error_type', 'ERROR')}: {getattr(f, 'detail', '')}"
+            for f in failures_raw
+        )
+        last_used = str(getattr(reasoning, "last_adapter_used", default_adapter_name))
+        fallback_used = bool(failure_codes) or ("fallback" in last_used) or ("degraded" in last_used)
+        stop_val = state.stop_reason.value if state.stop_reason else "completed"
+        causal_explanation = (
+            state.trajectory[-1].reasoning_summary
+            if state.trajectory and state.trajectory[-1].reasoning_summary
+            else obs.summary
+        )
         return AgentRunnerOutput(
             trajectory=tuple(state.trajectory),
-            stop_reason=state.stop_reason.value if state.stop_reason else "completed",
+            stop_reason=stop_val,
             budget_used={
                 "steps": usage.steps,
                 "tool_calls": usage.tool_calls,
@@ -473,6 +590,14 @@ def build_deterministic_agent_runner(
                 "actions_this_hour": usage.actions_this_hour,
             },
             proposal_refs=proposal_refs,
+            reasoning_adapter=last_used,
+            reasoning_model=default_model_name,
+            fallback_used=fallback_used,
+            provider_failures=failure_codes,
+            causal_explanation=causal_explanation,
+            recommended_actions=_derive_recommendations(
+                tuple(state.trajectory), stop_val, state.kill_switch_active,
+            ),
         )
 
     return _run
@@ -502,9 +627,15 @@ class AgentInvestigationService:
         queries: Queries,
         *,
         budget: AgentBudget | None = None,
+        question: str | None = None,
+        focus: str | None = None,
+        requester: Actor | None = None,
     ) -> dict[str, Any]:
         if self.agent_runner is None:
             raise LookupError("AGENT_LOOP_UNAVAILABLE")
+
+        clean_question = question.strip()[:500] if isinstance(question, str) and question.strip() else None
+        clean_focus = focus if focus in ("all", "metrics", "logs", "traces", "changes") else "all"
 
         kill_state = self.ledger.get_kill_state()
         kill_active = bool(kill_state.get("kill_enabled", True))
@@ -519,16 +650,31 @@ class AgentInvestigationService:
         )
         clock = SimulationClock(run_context.as_of)
 
-        output = self.agent_runner(
-            incident_id,
-            run_context,
-            queries,
-            self.command_service,
-            clock,
-            active_budget,
-            autonomy,
-            kill_active,
-        )
+        try:
+            output = self.agent_runner(
+                incident_id,
+                run_context,
+                queries,
+                self.command_service,
+                clock,
+                active_budget,
+                autonomy,
+                kill_active,
+                question=clean_question,
+                focus=clean_focus,
+            )
+        except TypeError:
+            # Backward-compatible fallback for injected 8-arg test runners (e.g. test_agent_bridge.py)
+            output = self.agent_runner(
+                incident_id,
+                run_context,
+                queries,
+                self.command_service,
+                clock,
+                active_budget,
+                autonomy,
+                kill_active,
+            )
         investigation_id = f"inv-{uuid4()}"
         persisted_steps: list[dict[str, Any]] = []
         for step in output.trajectory:
@@ -561,4 +707,13 @@ class AgentInvestigationService:
             "trajectory_count": len(persisted_steps),
             "steps": persisted_steps,
             "real_remediation_enabled": False,
+            "reasoning_adapter": output.reasoning_adapter,
+            "reasoning_model": output.reasoning_model,
+            "fallback_used": output.fallback_used,
+            "provider_failures": list(output.provider_failures),
+            "causal_explanation": output.causal_explanation,
+            "recommended_actions": list(output.recommended_actions),
+            "question": clean_question,
+            "focus": clean_focus,
+            "requested_by": requester.subject if requester is not None else None,
         }

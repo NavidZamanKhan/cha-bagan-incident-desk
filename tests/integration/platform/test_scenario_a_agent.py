@@ -207,6 +207,7 @@ def test_real_merged_agent_loop_and_signals_real_pipeline_on_scenario_a(monkeypa
     client = TestClient(authed_app)
     key = f"real-loop-a-{uuid4()}"
     incident_id = None
+    other_incident_id = None
     try:
         # 1. Replay Scenario A through real `signals_real` SLI evaluator (4260 / 30000 bad).
         run = client.post("/api/v1/runs",
@@ -216,13 +217,30 @@ def test_real_merged_agent_loop_and_signals_real_pipeline_on_scenario_a(monkeypa
         stages = {s["stage"]: s["status"] for s in run["pipeline"]["stages"]}
         assert stages["collect"] == "complete"
         assert stages["observe"] == "complete"
-        assert run["pipeline"]["termination_reason"] == "CORRELATOR_UNAVAILABLE"
+        assert run["pipeline"]["termination_reason"] == "ATTRIBUTOR_UNAVAILABLE"
 
         events = client.get(f"/api/v1/history/{incident_id}").json()["items"]
         observe_ev = next(e for e in events if e["payload"].get("stage") == "observe")
         assert observe_ev["payload"]["summary"]["bad"] == 4260
         assert observe_ev["payload"]["summary"]["total"] == 30000
         assert observe_ev["payload"]["source"] == "integrated"
+        correlate_ev = next(e for e in events if e["payload"].get("stage") == "correlate")
+        linked = correlate_ev["evidence_refs"]
+        assert correlate_ev["event_type"] == "evidence_linked"
+        assert correlate_ev["run_id"] == run["id"]
+        assert correlate_ev["payload"]["source"] == "integrated"
+        assert correlate_ev["payload"]["summary"]["evidence_count"] == 18
+        assert len(linked) == 18 and len(set(linked)) == 18
+        assert all(ref.startswith(f"ev-{run['id']}-") for ref in linked)
+        provenance = correlate_ev["payload"]["evidence_provenance"]
+        assert {item["id"] for item in provenance} == set(linked)
+        assert {item["kind"] for item in provenance} == {"metric", "log", "span", "change"}
+        assert all(item["source_ref"] and item["raw_digest"]
+                   and item["adapter"] == "fixture-corrected" for item in provenance)
+        assert {"CFG-014", "CFG-014b"} <= {item["source_ref"] for item in provenance}
+        gap_codes = set(correlate_ev["payload"]["gaps"])
+        assert {"TRACE_NOT_FOUND", "EXEMPLARS_UNAVAILABLE", "SPAN_TIMING_UNMEASURED"} <= gap_codes
+        assert {item["code"] for item in correlate_ev["payload"]["evidence_gaps"]} == gap_codes
 
         # 2. Kill switch ON -> real AgentLoop runs L0 read-only triage (metrics, logs, changes) & stops cleanly!
         inv_l0 = client.post(f"/api/v1/incidents/{incident_id}/investigate")
@@ -235,7 +253,7 @@ def test_real_merged_agent_loop_and_signals_real_pipeline_on_scenario_a(monkeypa
         assert client.get(f"/api/v1/incidents/{incident_id}/proposals").json()["items"] == []
 
         # 3. Clear kill switch + set L2 -> real AgentLoop runs read triage, sees explicit
-        #    CORRELATE_UNAVAILABLE gap, honestly calls `ask_operator` via PlatformIncidentCommand,
+        #    ATTRIBUTOR_UNAVAILABLE gap, honestly calls `ask_operator` via PlatformIncidentCommand,
         #    and stops with `escalation_required` without fabricating a root cause!
         ks = client.get("/api/v1/controls/kill-switch").json()
         assert client.put("/api/v1/controls/kill-switch", json={"enabled": False},
@@ -262,23 +280,36 @@ def test_real_merged_agent_loop_and_signals_real_pipeline_on_scenario_a(monkeypa
         proposals = client.get(f"/api/v1/incidents/{incident_id}/proposals").json()["items"]
         assert len(proposals) == 1
         assert proposals[0]["event_type"] == "approval_requested"
-        assert "CORRELATOR_UNAVAILABLE" in proposals[0]["payload"]["missing"]
+        assert "ATTRIBUTOR_UNAVAILABLE" in proposals[0]["payload"]["missing"]
         cited = proposals[0]["payload"]["evidence_refs"]
         assert any("#log_lines/" in ref for ref in cited)
         assert any("#config_revisions/" in ref for ref in cited)
+        assert set(linked) <= set(cited)
         assert all(ref.startswith(("fixture:corrected/scenario-A.compact.json#",
-                                   f"ev-{run['id']}-metric-")) for ref in cited)
+                                   f"ev-{run['id']}-")) for ref in cited)
+        other = client.post("/api/v1/runs",
+                            json={"dataset_ref": "corrected/scenario-A.compact.json"},
+                            headers={"Idempotency-Key": f"{key}-other"}).json()
+        other_incident_id = other["incident_id"]
+        other_events = client.get(f"/api/v1/history/{other_incident_id}").json()["items"]
+        other_linked = next(e for e in other_events if e["payload"].get("stage") == "correlate")
+        assert other_linked["run_id"] == other["id"]
+        assert len(other_linked["evidence_refs"]) == 18
+        assert set(linked).isdisjoint(other_linked["evidence_refs"])
+        assert all(ref.startswith(f"ev-{other['id']}-") for ref in other_linked["evidence_refs"])
     finally:
         kv = PostgresAuthorization().get_kill_state()["version"]
         PostgresAuthorization().kill(lead, True, kv, f"{key}-restore")
         with _connect() as conn, conn.cursor() as cur:
             cur.execute("DELETE FROM platform_audit.reservations WHERE scope_key = 'platform:kill' "
                         "AND idempotency_key IN (%s,%s)", (f"{key}-clear", f"{key}-restore"))
-            if incident_id:
-                cur.execute("DELETE FROM platform_audit.notification_deliveries WHERE incident_id = %s", (incident_id,))
-                cur.execute("DELETE FROM platform_audit.platform_alerts WHERE incident_id = %s", (incident_id,))
+            for current_incident in (incident_id, other_incident_id):
+                if not current_incident:
+                    continue
+                cur.execute("DELETE FROM platform_audit.notification_deliveries WHERE incident_id = %s", (current_incident,))
+                cur.execute("DELETE FROM platform_audit.platform_alerts WHERE incident_id = %s", (current_incident,))
                 cur.execute("DELETE FROM platform_audit.reservations WHERE scope_key IN (%s,%s,%s,%s,%s)",
-                            ("replay-intake", f"pipeline:{incident_id}", f"control:{incident_id}",
-                             f"proposal:{incident_id}", f"agent-step:{incident_id}"))
-                cur.execute("DELETE FROM platform_audit.events WHERE stream_id = %s", (incident_id,))
-                cur.execute("DELETE FROM platform_audit.streams WHERE stream_id = %s", (incident_id,))
+                            ("replay-intake", f"pipeline:{current_incident}", f"control:{current_incident}",
+                             f"proposal:{current_incident}", f"agent-step:{current_incident}"))
+                cur.execute("DELETE FROM platform_audit.events WHERE stream_id = %s", (current_incident,))
+                cur.execute("DELETE FROM platform_audit.streams WHERE stream_id = %s", (current_incident,))

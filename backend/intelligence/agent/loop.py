@@ -218,12 +218,66 @@ def parse_model_reply(
     )
 
 
+def _summarize_read_result(value: Any, run_id: str) -> str | None:
+    """Build a bounded, run-scoped factual summary of a READ tool result for model grounding."""
+    parts: list[str] = []
+    if isinstance(value, SeriesSet) and value.quality is not DataQuality.UNAVAILABLE:
+        for series in value.series[:4]:
+            if series.labels.get("run_id") != run_id:
+                continue
+            pts = [p.value for p in series.points if p.value is not None]
+            val_txt = str(pts[-1]) if pts else "null"
+            lbls = {
+                k: v
+                for k, v in series.labels.items()
+                if k not in ("run_id", "source_ref")
+            }
+            parts.append(f"{series.name}{lbls}={val_txt}")
+    elif isinstance(value, Page):
+        for item in value.items[:3]:
+            if getattr(item, "run_id", None) != run_id:
+                continue
+            svc = getattr(item, "service", "") or ""
+            lvl = getattr(item, "severity", "") or ""
+            flags = getattr(item, "response_flags", None) or ""
+            body = str(getattr(item, "body", "") or "")[:120]
+            parts.append(f"[{lvl} {svc} flags={flags}] {body}")
+    elif isinstance(value, ChangePageWithSourceReceipts):
+        for item in value.items[:3]:
+            if item.run_id != run_id:
+                continue
+            parts.append(
+                f"{item.source.value}:{item.target}:{item.field_path or ''} "
+                f"{item.previous_value}->{item.current_value} rev={item.revision}"
+            )
+    elif isinstance(value, Revision):
+        for item in value.changes[:3]:
+            if item.run_id != run_id:
+                continue
+            parts.append(
+                f"{item.target}:{item.field_path or ''} "
+                f"{item.previous_value}->{item.current_value} rev={item.revision}"
+            )
+    elif isinstance(value, TraceGraph):
+        for span in value.spans[:4]:
+            if span.attributes.get("run_id") != run_id:
+                continue
+            code = span.attributes.get("http.response.status_code", span.status_code or "")
+            flags = span.attributes.get("response_flags", "")
+            parts.append(f"{span.service}({span.kind})={code} flags={flags}")
+    if not parts:
+        return None
+    joined = "; ".join(parts)
+    return joined[:480]
+
+
 def _format_step_result(
     step_index: int,
     tool_name: str,
     status: str,
     *,
     error_code: str | None = None,
+    evidence_excerpt: str | None = None,
 ) -> str:
     payload: dict[str, Any] = {
         "schema": _RUNTIME_STEP_SCHEMA,
@@ -233,6 +287,8 @@ def _format_step_result(
     }
     if error_code is not None:
         payload["error_code"] = error_code
+    if evidence_excerpt:
+        payload["evidence_excerpt"] = evidence_excerpt
     return json.dumps(payload, sort_keys=True, separators=(",", ":"))
 
 
@@ -784,12 +840,18 @@ class AgentLoop:
                 error_text = f"{exec_res.error_code or 'TOOL_FAILED'}: {exec_res.error_detail or 'failed'}"
 
             # Update runtime history and observation gaps from validated tool results ONLY
+            excerpt = (
+                _summarize_read_result(exec_res.value, current_runtime.run_context.run_id)
+                if exec_res.ok and tool_cat == ToolCategory.READ
+                else None
+            )
             history.append(
                 _format_step_result(
                     step_index,
                     proposal.tool_name,
                     result_status,
                     error_code=exec_res.error_code,
+                    evidence_excerpt=excerpt,
                 )
             )
             admitted_read_refs = read_refs if evidence_bundle is None else ()

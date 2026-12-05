@@ -11,6 +11,7 @@ This file defines repository rules for AI agents and human contributors.
   - `feat/evidence-engine` — Akib (Evidence & Causal Intelligence)
   - `feat/platform-recovery` — Sakib (Backend & Infrastructure)
   - `feat/agent-frontend` — Navid (Agentic AI & Frontend)
+  - `feat/frontend` — Tahmid is the sole owner of `frontend/` on this branch. See [Frontend handoff](frontend/docs/HANDOFF.md).
 - Merge tested slices into `playground` via reviewed PRs/merges; only green checkpoints are promoted to `main`.
 
 ## 2. Shared Contract Governance
