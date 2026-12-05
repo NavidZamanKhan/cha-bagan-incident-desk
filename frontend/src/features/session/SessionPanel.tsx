@@ -10,7 +10,7 @@ interface SessionPanelProps {
   onSignOut: () => void;
 }
 
-/** Who is signed in. Mock mode needs no sign-in; live mode needs a token for protected actions. */
+/** Who is signed in. Mock mode needs no sign-in; live mode needs a demo role for protected actions. */
 export function SessionPanel({ mode, actor, onSignIn, onSignOut }: SessionPanelProps) {
   if (mode === "mock") {
     return <p className="px-1 text-[13px] text-muted-foreground">Mock operator, no sign-in needed.</p>;
@@ -19,7 +19,7 @@ export function SessionPanel({ mode, actor, onSignIn, onSignOut }: SessionPanelP
     return (
       <div className="rounded-xl bg-card p-3 text-[13px] ring-1 ring-sidebar-border">
         <p className="mb-2">Not signed in. You can look, but approvals and controls will be refused.</p>
-        <Button className="h-10 w-full font-semibold" onClick={onSignIn}>Sign in</Button>
+        <Button className="h-10 w-full font-semibold" onClick={onSignIn}>Choose a role</Button>
       </div>
     );
   }

@@ -16,7 +16,9 @@ export function formatCount(value: number | null | undefined): string {
 
 export function formatBurn(value: number | null | undefined): string {
   if (value == null || !Number.isFinite(value)) return EMPTY;
-  return `${value >= 10 ? Math.round(value) : value.toFixed(1)}×`;
+  // Whole numbers stay whole (142×); otherwise keep one decimal so 14.4× is not shown as 14×.
+  const text = Number.isInteger(value) ? String(value) : value >= 100 ? String(Math.round(value)) : value.toFixed(1);
+  return `${text}×`;
 }
 
 /** Spec: store UTC, show Bangladesh Standard Time (UTC+6). */
